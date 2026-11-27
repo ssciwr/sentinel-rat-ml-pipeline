@@ -72,6 +72,8 @@ fire==0.7.1
     # via
     #   sahi
     #   yolov5
+flatbuffers==25.12.19
+    # via onnxruntime
 fonttools==4.68.0
     # via matplotlib
 fsspec==2026.9.0
@@ -174,6 +176,7 @@ numpy==1.26.4 ; platform_machine == 'x86_64' and sys_platform == 'darwin'
     #   ml-dtypes
     #   onnx
     #   onnx2torch
+    #   onnxruntime
     #   pandas
     #   pybboxes
     #   reverse-geocoder
@@ -193,6 +196,7 @@ numpy==2.5.5 ; platform_machine != 'x86_64' or sys_platform != 'darwin'
     #   ml-dtypes
     #   onnx
     #   onnx2torch
+    #   onnxruntime
     #   opencv-python
     #   opencv-python-headless
     #   pandas
@@ -211,11 +215,17 @@ numpy==2.5.5 ; platform_machine != 'x86_64' or sys_platform != 'darwin'
 nvidia-ml-py==13.615.71
     # via ultralytics
 onnx==1.19.0 ; platform_machine == 'x86_64' and sys_platform == 'darwin'
-    # via onnx2torch
+    # via
+    #   onnx2torch
+    #   sentinel-rat-ml-pipeline
 onnx==1.23.2 ; platform_machine != 'x86_64' or sys_platform != 'darwin'
-    # via onnx2torch
+    # via
+    #   onnx2torch
+    #   sentinel-rat-ml-pipeline
 onnx2torch==1.5.15
     # via speciesnet
+onnxruntime==1.32.0
+    # via sentinel-rat-ml-pipeline
 opencv-python==5.0.0.93 ; sys_platform == 'never'
     # via
     #   sahi
@@ -230,6 +240,7 @@ packaging==26.3
     #   huggingface-hub
     #   kagglehub
     #   matplotlib
+    #   onnxruntime
     #   tensorboard
 pandas==2.3.3 ; platform_machine == 'x86_64' and sys_platform == 'darwin'
     # via
@@ -267,6 +278,7 @@ protobuf==7.36.2
     # via
     #   kagglesdk
     #   onnx
+    #   onnxruntime
     #   tensorboard
 psutil==7.2.2
     # via
