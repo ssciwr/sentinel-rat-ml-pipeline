@@ -83,26 +83,90 @@ The running detector and classifier form the **session**. It is built on the fir
 }
 ```
 
-`source` is the config file, or `request` for an uploaded config; `weights` is the `model_path`, or `hf:<repo>/<file>[@<revision>]` for Hugging Face Hub weights. Detector cards list the labels the detector returns (after `label_map`), classifier cards the number of classes.
+`source` identifies the deployment config file or is `request` for an uploaded config. `weights` shows the selected model path, the ONNX graph path within a local bundle, or `hf:<repo>/<file>[@<revision>]` for a Hub file. Detector cards list the labels the detector returns (after `label_map`). Classifier cards list the number of classes.
 
-`POST /api/v1/session` builds a new session and replaces the running one. Its optional body holds complete model configs (the YAML keys below, as JSON objects) for `detector` and/or `classifier`; a role without a config (or a request without a body) is built from its environment variable, re-reading the config file. Configs may point at Hugging Face Hub weights (`hf_repo`, `hf_filename`, `hf_revision`), which the server downloads.
+`POST /api/v1/session` builds a new session and replaces the running one. Its optional body holds deployment configs (the YAML keys below, as JSON objects) for `detector` and/or `classifier`. For each role without an uploaded config, the server re-reads the config file named by its environment variable. This example selects an ONNX classifier at a pinned Hugging Face Hub commit and uses the configured detector.
 
 ```json
-{"classifier": {"type": "TorchClassifier", "info": {"name": "rodent-classifier", "version": "0.2"},
-                "hf_repo": "org/rodent-models", "hf_filename": "classifier.pt", "conf_limit": 0.25,
-                "preprocessing": {"resize": {"size": [448, 448]}}, "classes": [...], "apply_softmax": true}}
+{
+  "classifier": {
+    "type": "OnnxClassifier",
+    "hf_repo": "org/rodent-classifier",
+    "hf_revision": "0123456789abcdef0123456789abcdef01234567",
+    "conf_limit": 0.25
+  }
+}
 ```
 
-The new session is fully built before it replaces the old one: an invalid config (or an unknown role) gives **422**, `hf_repo` weights that cannot be downloaded from the Hugging Face Hub give **502**, and in both cases the old session keeps running. Download failures inside the SpeciesNet SDK (Kaggle, GitHub, `hf:` model ids) count as config errors (**422**). The `detail` of a 422 is a message for config errors and FastAPI's list of validation errors for a malformed body (e.g. an unknown role). The response is the new session's model cards.
+The new session is fully built before it replaces the old one. Invalid configs give **422** and failed `hf_repo` artifact downloads give **502**. In both cases, the old session keeps running. Download failures inside the SpeciesNet SDK (Kaggle, GitHub, `hf:` model ids) count as config errors (**422**). The `detail` of a 422 is a message for config errors and FastAPI's list of validation errors for a malformed body (e.g. an unknown role). The response is the new session's model cards.
 
-**Security:** an uploaded config decides what the server downloads and unpickles, and torch models are loaded with `weights_only=False`, which can run code from the file. The session endpoint must only be reachable by the trusted client.
+**Security** — Model configs choose the artifacts the server loads. Some backends deserialize pickled checkpoints, which can run code when loaded. Use trusted model sources and restrict the session endpoint to trusted clients.
 
 For every requested image, `services/analysis.py` loads the image once, runs the detector on it (`services/detection.py`), crops each `animal` detection and classifies the crop (`services/classification.py`). Images are processed one at a time, on CPU.
 
-Config keys:
+### ONNX deployments
+
+Use `OnnxDetector` or `OnnxClassifier` with either `bundle_path` or the Hub pair `hf_repo` and `hf_revision`. Hub deployments require a full 40-character commit hash and fetch all bundle files at that commit. Set `conf_limit` between 0 and 1. Detectors also accept an optional `label_map`.
+
+For example, a local detector deployment file could contain the following.
 
 ```yaml
-type: TorchClassifier              # YoloDetector | SpeciesnetDetector | TorchDetector | YoloClassifier | SpeciesnetClassifier | TorchClassifier
+type: OnnxDetector
+bundle_path: /etc/ml/animal-detector
+conf_limit: 0.25
+label_map: {rodent: animal}
+```
+
+Each bundle has three files.
+
+- `config.yaml` — The versioned manifest containing the model identity, ONNX graph path, opsets, tensors, class order, preprocessing, and calibration.
+- The `.onnx` file named by `model_file` — A path relative to the bundle root. Use a self-contained graph with standard ONNX operators and tensor data embedded in the graph.
+- `README.md` — The bundle's model card. Record the model version, provenance, evaluation results, intended use, and out-of-scope use here.
+
+This classifier manifest is for an export with two classes and 448 × 448 input.
+
+```yaml
+schema_version: 1
+role: classifier
+info:
+  name: rodent-classifier
+  version: "0.2"
+  description: Rodent species classifier
+model_file: model.onnx
+opsets: {ai.onnx: 18}
+input: {name: images, dtype: float32, shape: [1, 3, 448, 448]}
+output:
+  name: output0
+  dtype: float32
+  shape: [1, 2]
+  score_semantics: probabilities
+classes:
+  - {genus: Rattus, species: rattus, common_name: black rat}
+  - {genus: Rattus, species: norvegicus, common_name: brown rat}
+preprocessing:
+  - name: PILToTensor
+  - name: ToDtype
+    args: [float32]
+    kwargs: {scale: true}
+  - name: Resize
+    args: [[448, 448]]
+    kwargs: {interpolation: bilinear, antialias: true}
+calibration: {method: none}
+```
+
+Use the tensor names, dimensions, and opset from the actual export. Use `null` for a dynamic dimension in the manifest. Preprocessing is an ordered list of public torchvision v2 transform names with optional positional `args` and named `kwargs`. The example converts an RGB image to a scaled float32 tensor and resizes it. Match the deterministic preprocessing used during training, including the operation order and interpolation. The service adds the batch dimension and runs the graph through CPU ONNX Runtime. Version 1 supports `calibration: {method: none}`.
+
+Session loading validates the graph signature and constructs the transform pipeline. The service checks the resulting tensor's dtype and shape for each image during inference. Session rollback applies to errors raised while loading the session.
+
+- A classifier returns a float32 `[1, C]` vector of class probabilities, one per taxonomy entry in `classes`, in that order. The probabilities sum to 1 and are used directly.
+- A detector uses `role: detector` and a list of label strings as `classes`. Its float32 output is decoded `[1, K, 6]` rows of `(x1, y1, x2, y2, score, class_index)`. Corners are normalized to the original image, so the preprocessing and graph must preserve or account for its geometry. Scores lie between 0 and 1. Rows with score 0 are padding. The service filters detections by confidence, ranks them, and applies the deployment's optional label map.
+
+### YOLO and SpeciesNet deployments
+
+These backends use their existing config format, as shown in this YOLO classifier example.
+
+```yaml
+type: YoloClassifier               # YoloDetector | SpeciesnetDetector | YoloClassifier | SpeciesnetClassifier
 info:                              # reported as detection_model / classification_model
   name: rodent-classifier
   version: "0.1"
@@ -113,8 +177,6 @@ conf_limit: 0.25                   # [0, 1]; SpeciesNet: [0.01, 1]
 preprocessing: {}                  # required; torchvision v2 transforms, e.g. {resize: {size: [448, 448]}}; SpeciesNet: empty
 classes:                           # classifiers: one taxonomy entry per model output, in order
   - {genus: Rattus, species: norvegicus, common_name: brown rat}
-apply_softmax: true                # TorchClassifier: true if the model outputs logits
-# labels: [animal, human, vehicle] # TorchDetector: label of each class index
 # label_map: {cat: animal}         # detectors, optional: rename model labels
 ```
 
@@ -122,7 +184,6 @@ apply_softmax: true                # TorchClassifier: true if the model outputs 
 - `SpeciesnetClassifier` uses SpeciesNet's crop classifier on each crop; `model_path` defaults to `kaggle:google/speciesnet/pyTorch/v4.0.3a/1` (only crop classifiers are accepted). It has no `classes` key: the taxonomy comes from the model's label file. Its output is the raw classifier, without SpeciesNet's geofencing and taxonomic rollup; a few classes share a taxonomy (they differ only in SpeciesNet's internal id), so one crop can get two classifications with the same taxonomy.
 - SpeciesNet `model_path`s may be a local model folder, a `kaggle:` id or an `hf:` id (all handled by the SDK; `hf_repo`/`hf_filename` are not supported because a SpeciesNet model is a folder). Both SpeciesNet models also fetch the MegaDetector v5a weights from GitHub on first use, as listed in their `info.json`.
 - YOLO models are ultralytics weights; `model_path` may be an ultralytics asset name such as `yolo26n.pt`, which ultralytics downloads.
-- Torch models are whole pickled `nn.Module`s (`torch.save(model)`), loaded with `weights_only=False`: load trusted files only. A classifier must return `[1, C]` logits or probabilities, a detector `[1, K, 6]` rows `(x1, y1, x2, y2, score, class_index)` with relative corners; rows with score 0 are padding.
 
 ### Baseline configs
 
