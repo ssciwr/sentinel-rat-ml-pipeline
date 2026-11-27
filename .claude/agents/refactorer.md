@@ -1,9 +1,9 @@
 ---
 name: refactorer
-description: Independently reviews code and tests
+description: Refactors existing code according to given criteria
 model: sonnet
 effort: high
-tools: Read, Grep, Glob
+tools: Read, Grep, Glob, Edit, Write, Bash
 maxTurns: 100
 ---
 # Refactorer subagent
