@@ -7,7 +7,8 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 - Python 3.13 or later
 - FastAPI and Uvicorn for the HTTP service
 - Pydantic and pydantic-settings for schemas and settings
-- PyTorch and torchvision for CPU inference and image preprocessing
+- ONNX Runtime for CPU inference with custom detector and classifier bundles
+- PyTorch for other backends and torchvision v2 for image preprocessing
 - Ultralytics YOLO and SpeciesNet for detection and classification
 - Hugging Face Hub for downloading model weights and PyYAML for model configuration
 - uv for dependency management and Hatchling for packaging
