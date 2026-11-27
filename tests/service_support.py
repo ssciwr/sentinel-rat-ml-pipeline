@@ -8,9 +8,8 @@ between red and blue.
 """
 
 import io
+import shutil
 from pathlib import Path
-
-import torch
 import yaml
 from PIL import Image
 
@@ -44,66 +43,72 @@ def config_values(path: Path) -> dict:
 
 
 def write_service_configs(directory: Path) -> tuple[Path, Path]:
-    """Pickle the tiny detector and classifier and write their YAML configs.
+    """Build tiny ONNX detector and classifier bundles and their deployment configs.
 
     Args:
-        directory: Where the `.pt` files and configs are written.
+        directory: Where the bundles and deployment configs are written.
 
     Returns:
         The detector config path and the classifier config path.
     """
-    detector_pt = directory / "service_detector.pt"
-    classifier_pt = directory / "service_classifier.pt"
-    torch.save(tiny_models.FixedRowsDetector(DETECTOR_ROWS), detector_pt)
-    torch.save(tiny_models.ColourClassifier(), classifier_pt)
-
-    detector_config = _write_detector_config(directory / "detector.yaml", detector_pt)
-    classifier_config = directory / "classifier.yaml"
-    classifier_config.write_text(
-        yaml.safe_dump(
-            {
-                "type": "TorchClassifier",
-                "info": CLASSIFIER_INFO,
-                "model_path": str(classifier_pt),
-                "conf_limit": 0.05,
-                "preprocessing": {},
-                "classes": COLOUR_TAXA,
-                "apply_softmax": True,
-            }
-        )
+    detector = _detector_bundle(directory / "detector", DETECTOR_ROWS)
+    classifier = tiny_models.write_colour_classifier(
+        directory / "classifier", info=CLASSIFIER_INFO, classes=COLOUR_TAXA
     )
-    return detector_config, classifier_config
+    return (
+        _write_deployment(directory / "detector.yaml", detector, "OnnxDetector", 0.5),
+        _write_deployment(directory / "classifier.yaml", classifier, "OnnxClassifier", 0.05),
+    )
 
 
 def write_broken_detector_config(directory: Path) -> Path:
-    """Write a detector config whose model breaks the output contract (a score above 1).
+    """Write a config whose detector breaks the output contract with a score above 1.
 
     Args:
-        directory: Where the `.pt` file and the config are written.
+        directory: Where the ONNX bundle and deployment config are written.
 
     Returns:
-        The config path.
+        The deployment config path.
     """
-    model_pt = directory / "broken_detector.pt"
-    torch.save(tiny_models.ContractBreaker("det_score_range"), model_pt)
-    return _write_detector_config(directory / "broken_detector.yaml", model_pt)
+    broken_rows = [[*ANIMAL_BOX.values(), 1.5, 0.0]]
+    bundle = _detector_bundle(directory / "broken_detector", broken_rows)
+    return _write_deployment(directory / "broken_detector.yaml", bundle, "OnnxDetector", 0.5)
 
 
-def _write_detector_config(path: Path, model_pt: Path) -> Path:
-    """Write the service's TorchDetector config for the pickled module `model_pt`."""
+def _detector_bundle(path: Path, rows: list[list[float]]) -> Path:
+    """Write a detector graph emitting the supplied decoded rows."""
+    return tiny_models.write_constant_bundle(
+        path, role="detector", info=DETECTOR_INFO, classes=DETECTOR_LABELS, output=[rows]
+    )
+
+
+def _write_deployment(path: Path, bundle: Path, model_type: str, conf_limit: float) -> Path:
+    """Write the local deployment selector for an ONNX bundle."""
     path.write_text(
-        yaml.safe_dump(
-            {
-                "type": "TorchDetector",
-                "info": DETECTOR_INFO,
-                "model_path": str(model_pt),
-                "conf_limit": 0.5,
-                "preprocessing": {},
-                "labels": DETECTOR_LABELS,
-            }
-        )
+        yaml.safe_dump({"type": model_type, "bundle_path": str(bundle), "conf_limit": conf_limit}),
+        encoding="utf-8",
     )
     return path
+
+
+def renamed_deployment(config: Path, bundle: Path, name: str) -> dict:
+    """Copy a bundle and return a config that selects it with new model identity.
+
+    Args:
+        config: Deployment selector of the original bundle.
+        bundle: Directory for the copy.
+        name: New model name written to the copy's manifest.
+
+    Returns:
+        Selector for the renamed copy.
+    """
+    deployment = config_values(config)
+    shutil.copytree(deployment["bundle_path"], bundle)
+    manifest = bundle / "config.yaml"
+    values = config_values(manifest)
+    values["info"]["name"] = name
+    manifest.write_text(yaml.safe_dump(values), encoding="utf-8")
+    return deployment | {"bundle_path": str(bundle)}
 
 
 def write_truncated_jpeg(path: Path) -> Path:

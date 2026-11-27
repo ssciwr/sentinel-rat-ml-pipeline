@@ -6,9 +6,9 @@ Every model follows one contract:
   plus a `type` key naming the model class (`build_model`; `read_config` reads such a mapping
   from a YAML file, `load_model` does both);
 - `info` (name, version, description) names the model in API responses;
-- weights come from exactly one source: a local `model_path`, or a Hugging Face Hub file
-  (`hf_repo` + `hf_filename`, optional `hf_revision`);
-- a `preprocessing` node (possibly empty) holds torchvision v2 transforms;
+- model artifacts come from a local path or the Hugging Face Hub. ONNX uses a bundle with a
+  versioned serving manifest; the other backends use their existing weights and config;
+- preprocessing uses the model's torchvision v2 transforms or the backend's built-in transforms;
 - `predict(image)` takes one RGB PIL image (loading files is the caller's job), preprocesses it,
   runs the model and returns `(probabilities, payload)`: detectors return box scores and labelled
   `Detection`s, classifiers return the full probability vector and `Classification`s.
@@ -16,11 +16,10 @@ Every model follows one contract:
 There is no batching: every call processes one image. All inference runs on CPU.
 """
 
-import pickle
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 # httpx2 is huggingface_hub's HTTP client (a dependency of it); its network errors are no OSErrors
 import httpx2
@@ -32,11 +31,16 @@ from speciesnet.classifier import SpeciesNetClassifier
 from speciesnet.detector import SpeciesNetDetector
 from speciesnet.utils import BBox
 from torchvision.transforms import v2
-from torchvision.transforms.v2 import functional as tv_functional
 from ultralytics import YOLO
 from ultralytics.utils.downloads import GITHUB_ASSETS_NAMES
 
+from ml_pipeline.models.artifacts import WeightsDownloadError
 from ml_pipeline.schemas.analysis import BoundingBox, Classification, Detection, ModelInfo, Taxon
+
+# Type checkers need the runner type without importing the native runtime at startup.
+if TYPE_CHECKING:
+    from ml_pipeline.models.onnx_bundle import OnnxBundle
+    from ml_pipeline.models.onnx_runtime import OnnxRunner
 
 # ------------------------------------------------------------------ module helpers
 
@@ -97,10 +101,6 @@ def _available_transforms() -> dict[str, type[v2.Transform]]:
 def _normalise_name(name: str) -> str:
     """Lower-case a transform name and drop underscores, for name matching."""
     return name.replace("_", "").lower()
-
-
-class WeightsDownloadError(Exception):
-    """Model weights could not be downloaded from the Hugging Face Hub (network, access, missing file)."""
 
 
 def resolve_weights(
@@ -198,7 +198,7 @@ def _validated_label_map(label_map: Any) -> dict[str, str]:
 
 
 def _validated_labels(labels: Any) -> tuple[str, ...]:
-    """Check a torch detector's `labels`: a non-empty sequence of unique, non-empty strings."""
+    """Check detector labels: a non-empty sequence of unique, non-empty strings."""
     if isinstance(labels, str) or not isinstance(labels, Sequence):
         raise TypeError(f"labels must be a list of label strings, got {labels!r}")
     if not all(isinstance(label, str) for label in labels):
@@ -370,7 +370,7 @@ class ClassifierBase(ModelBase[Classification]):
     """Classifiers: `predict` returns probability vectors and taxonomy-carrying classifications.
 
     `classes` holds one `Taxon` per model output index. Subclasses set it with `_set_classes`:
-    from their config before loading (YOLO, torch), or from the loaded model (SpeciesNet, whose
+    from their config before loading (YOLO, ONNX), or from the loaded model (SpeciesNet, whose
     label file carries the taxonomy). See `ModelBase` for the arguments.
     """
 
@@ -500,156 +500,105 @@ class YoloClassifier(_UltralyticsMixin, ClassifierBase):
         return probabilities, self._make_classifications(probabilities)
 
 
-# -------------------------------------------------------------------------- torch
+# --------------------------------------------------------------------------- ONNX
 
 
-class _TorchModelMixin:
-    """Shared loading and calling of plain `.pt` torch modules.
+def _onnx_types() -> tuple[type["OnnxBundle"], type["OnnxRunner"]]:
+    """Load ONNX classes on demand; Python caches the modules across calls."""
+    # ONNX Runtime initializes native code on import, so defer it until an ONNX model is selected.
+    from ml_pipeline.models.onnx_bundle import OnnxBundle
+    from ml_pipeline.models.onnx_runtime import OnnxRunner
 
-    The file format and its trust requirements are documented on `TorchClassifier` and
-    `TorchDetector`.
-
-    Model input: a float32 `[1, 3, H, W]` CPU tensor; the image is converted with
-    `ToImage + ToDtype(float32, scale=True)` (values in [0, 1]) and then passed through the
-    configured transforms. The leading batch dimension keeps modules ready for later batching.
-    The module is in eval mode and runs under `torch.inference_mode()`.
-    """
-
-    def _load_model(self, weights: str | Path) -> torch.nn.Module:
-        """Unpickle the module onto the CPU and put it into eval mode.
-
-        Raises:
-            ImportError: The package defining the pickled module class is not importable.
-            TypeError: The file does not contain an `nn.Module`.
-        """
-        # weights_only=False is required for whole pickled modules (the torch default is True).
-        try:
-            module = torch.load(weights, map_location=self.DEVICE, weights_only=False)
-        except (pickle.UnpicklingError, EOFError) as error:
-            # anticipated: not a torch.save pickle (e.g. safetensors, JSON, a truncated download)
-            raise ValueError(f"{weights} is not a whole module saved with torch.save ({error})") from error
-        except (ModuleNotFoundError, AttributeError) as error:
-            # pickle stores the module class by import path; anticipated when its package is missing
-            raise ImportError(
-                f"{weights} holds a module whose class is not importable here ({error}); "
-                "install the package that defines it"
-            ) from error
-        if not isinstance(module, torch.nn.Module):
-            raise TypeError(f"{weights} does not contain a torch.nn.Module but {type(module).__name__}")
-        return module.eval()
-
-    def _preprocess(self, image: Image.Image) -> torch.Tensor:
-        """Convert to a float [0, 1] tensor, then apply the configured transforms."""
-        tensor = tv_functional.to_dtype(tv_functional.to_image(image), torch.float32, scale=True)
-        return self.transform(tensor)
-
-    def _forward(self, preprocessed: Any) -> Any:
-        """Run the module on one preprocessed image, as a batch of one.
-
-        Raises:
-            TypeError: The configured preprocessing did not produce a tensor.
-        """
-        if not isinstance(preprocessed, torch.Tensor):
-            raise TypeError("torch models need tensors; preprocessing must not convert them back (e.g. to_pil_image)")
-        # as_subclass strips torchvision's tv_tensors.Image wrapper: the module gets a plain tensor
-        batch = preprocessed.as_subclass(torch.Tensor).unsqueeze(0)
-        with torch.inference_mode():
-            return self.model(batch)
-
-    @staticmethod
-    def _check_shape(output: Any, rank: int, last_dim: int, expected: str) -> None:
-        """Raise ValueError naming the `expected` output unless `output` is one tensor of that shape.
-
-        Args:
-            output: What the module returned.
-            rank: Required number of dimensions; the first one must be the batch of one.
-            last_dim: Required size of the last dimension.
-            expected: Human-readable description of the contract, for the error message.
-        """
-        if not isinstance(output, torch.Tensor):
-            raise ValueError(f"model must return {expected}, got {type(output).__name__}")
-        if output.ndim != rank or output.shape[0] != 1 or output.shape[-1] != last_dim:
-            raise ValueError(f"model must return {expected}, got shape {tuple(output.shape)}")
+    return OnnxBundle, OnnxRunner
 
 
-class TorchClassifier(_TorchModelMixin, ClassifierBase):
-    """Classifier from a pickled torch module that returns a single `[1, C]` tensor.
+class _OnnxModelMixin:
+    """Load a shared bundle and expose its compiled preprocessing to model adapters."""
 
-    Column i of the output corresponds to `classes[i]`.
+    _role: Literal["classifier", "detector"]
+    model: "OnnxRunner"
 
-    The `.pt` file must hold a whole pickled module (`torch.save(model)`), loaded with
-    `weights_only=False`: unpickling can run arbitrary code, so load trusted files only, and
-    the package defining the module class must be importable here.
+    def __init__(
+        self,
+        *,
+        conf_limit: float,
+        bundle_path: str | Path | None = None,
+        hf_repo: str | None = None,
+        hf_revision: str | None = None,
+        **kwargs,
+    ):
+        """Resolve a manifest and let the base construct the model from its local graph."""
+        _validate_conf_limit(conf_limit)
+        OnnxBundle, _ = _onnx_types()
+        bundle = OnnxBundle.load(self._role, bundle_path=bundle_path, hf_repo=hf_repo, hf_revision=hf_revision)
+        self._manifest = bundle.manifest
+        self._set_manifest_classes(self._manifest.classes)
+        super().__init__(
+            info=self._manifest.info.model_dump(),
+            preprocessing=None,
+            conf_limit=conf_limit,
+            model_path=bundle.graph_path,
+            **kwargs,
+        )
+        # The serving manifest owns the complete preprocessing recipe and artifact identity.
+        self.transform = self.model.transform
+        self.weights = bundle.weights
+
+    def _load_model(self, weights: str | Path) -> "OnnxRunner":
+        """Prepare the CPU session and validate the graph against its manifest."""
+        _, OnnxRunner = _onnx_types()
+        return OnnxRunner(Path(weights), self._manifest)
+
+    @abstractmethod
+    def _set_manifest_classes(self, classes: list[Taxon] | list[str]) -> None:
+        """Map the manifest classes to this adapter's output labels."""
+
+
+class OnnxClassifier(_OnnxModelMixin, ClassifierBase):
+    """Classifier that reads the graph's normalized probabilities in manifest class order.
 
     Args:
-        apply_softmax: True if the module returns logits, False if it returns probabilities
-            (values in [0, 1] summing to 1).
-        classes: One taxonomy mapping (fields of `Taxon`) per model output index, in order.
-        **kwargs: See `ModelBase`.
-
-    Raises:
-        TypeError: `apply_softmax` is not a bool, or `classes` is not a list.
-        ValueError: `classes` is empty or has an invalid entry.
+        conf_limit: Minimum score for returned classifications.
+        bundle_path: Local directory containing the model bundle.
+        hf_repo: Hugging Face repository containing the bundle, instead of bundle_path.
+        hf_revision: Full commit hash when using hf_repo.
     """
 
-    def __init__(self, *, apply_softmax: bool, classes: Sequence[Mapping[str, Any]], **kwargs):
-        if not isinstance(apply_softmax, bool):
-            raise TypeError(f"apply_softmax must be true or false, got {apply_softmax!r}")
-        self.apply_softmax = apply_softmax
+    _role = "classifier"
+
+    def _set_manifest_classes(self, classes: list[Taxon] | list[str]) -> None:
+        """Configure the taxonomy entries in output order."""
         self._set_classes(classes)
-        super().__init__(**kwargs)
 
     def _infer(self, preprocessed: torch.Tensor) -> tuple[torch.Tensor, list[Classification]]:
-        """Classify one preprocessed tensor."""
-        output = self._forward(preprocessed)
-        self._check_output(output)
-        if self.apply_softmax:
-            probabilities = torch.softmax(output.float(), dim=1)
-        else:
-            probabilities = output.float()
-        # clone: the output was computed under inference mode, and without softmax `probabilities`
-        # is still that inference tensor; callers get an ordinary tensor
-        row = probabilities[0].cpu().clone()
-        return row, self._make_classifications(row)
-
-    def _check_output(self, output: Any) -> None:
-        """Raise ValueError naming the expected output if the module broke the contract."""
-        expected = f"a single tensor [1, C={len(self.classes)}]"
-        self._check_shape(output, rank=2, last_dim=len(self.classes), expected=expected)
-        if self.apply_softmax:
-            if not torch.isfinite(output).all():
-                raise ValueError("classifier logits (apply_softmax: true) must be finite")
-        else:
-            if _outside_unit_interval(output).any():
-                raise ValueError("classifier probabilities (apply_softmax: false) must lie in [0, 1]")
-            if not torch.allclose(output.float().sum(dim=1), torch.ones(1), atol=1e-4):
-                raise ValueError("classifier probabilities (apply_softmax: false) must sum to 1")
+        """Check the graph's already-normalized output and map scores to taxa."""
+        probabilities = self.model.run(preprocessed)[0]
+        if _outside_unit_interval(probabilities).any():
+            raise ValueError("ONNX classifier probabilities must lie in [0, 1]")
+        if not torch.isclose(probabilities.sum(), probabilities.new_tensor(1.0), atol=1e-4):
+            raise ValueError("ONNX classifier probabilities must sum to 1")
+        return probabilities, self._make_classifications(probabilities)
 
 
-class TorchDetector(_TorchModelMixin, DetectorBase):
-    """Detector from a pickled torch module that returns a single `[1, K, 6]` tensor.
+class OnnxDetector(_OnnxModelMixin, DetectorBase):
+    """Detector with decoded `[1, K, 6]` rows of xyxy, probability and class index.
 
-    Each row is `(x1, y1, x2, y2, score, class_index)`, with corners relative (0-1) to the model
-    input tensor; they are passed through unchanged, so they are relative to the original image
-    only if preprocessing does not crop, pad or flip. `class_index` is an integer value indexing
-    `labels`. K may vary between calls. Rows with score 0 are padding and are always dropped.
-
-    The `.pt` file must hold a whole pickled module (`torch.save(model)`), loaded with
-    `weights_only=False`: unpickling can run arbitrary code, so load trusted files only, and
-    the package defining the module class must be importable here.
+    The graph and preprocessing must preserve box coordinates normalized to the original
+    image. Rows with a score of zero are padding. Class indices index the manifest labels.
 
     Args:
-        labels: The label of each class index, in order.
-        **kwargs: See `DetectorBase` / `ModelBase`.
-
-    Raises:
-        TypeError: `labels` is not a list of strings.
-        ValueError: `labels` is empty or has empty or duplicate entries.
+        conf_limit: Minimum score for returned detections.
+        bundle_path: Local directory containing the model bundle.
+        hf_repo: Hugging Face repository containing the bundle, instead of bundle_path.
+        hf_revision: Full commit hash when using hf_repo.
+        label_map: Optional mapping from graph labels to detection labels.
     """
 
-    def __init__(self, *, labels: Sequence[str], **kwargs):
-        self._labels = _validated_labels(labels)
-        super().__init__(**kwargs)
+    _role = "detector"
+
+    def _set_manifest_classes(self, classes: list[Taxon] | list[str]) -> None:
+        """Configure the detector labels in class index order."""
+        self._labels = _validated_labels(classes)
 
     @property
     def labels(self) -> tuple[str, ...]:
@@ -658,22 +607,15 @@ class TorchDetector(_TorchModelMixin, DetectorBase):
 
     def _infer(self, preprocessed: torch.Tensor) -> tuple[torch.Tensor, list[Detection]]:
         """Detect and label boxes in one preprocessed tensor."""
-        output = self._forward(preprocessed)
-        self._check_output(output)
-        rows = output[0].float().cpu()
+        rows = self.model.run(preprocessed)[0]
+        if _outside_unit_interval(rows[:, 4]).any():
+            raise ValueError("ONNX detector scores must lie in [0, 1]")
         # Mask computed once: padding (score 0) and rows below conf_limit are dropped here, and
         # only kept rows must carry valid boxes and class indices.
         kept = rows[(rows[:, 4] > 0) & (rows[:, 4] >= self.conf_limit)]
         self._check_kept_rows(kept)
         labels = [self._labels[int(class_index)] for class_index in kept[:, 5].tolist()]
         return self._make_detections(kept[:, :4], kept[:, 4], labels)
-
-    def _check_output(self, output: Any) -> None:
-        """Raise ValueError naming the expected output if the module broke the contract."""
-        expected = "a single tensor [1, K, 6] of (x1, y1, x2, y2, score, class_index)"
-        self._check_shape(output, rank=3, last_dim=6, expected=expected)
-        if _outside_unit_interval(output[..., 4]).any():
-            raise ValueError("detector scores must lie in [0, 1]")
 
     def _check_kept_rows(self, rows: torch.Tensor) -> None:
         """Raise ValueError for kept rows with invalid boxes or class indices."""
@@ -993,18 +935,18 @@ def model_class_of(config: Mapping[str, Any]) -> type[ModelBase]:
             return YoloDetector
         case "SpeciesnetDetector":
             return SpeciesnetDetector
-        case "TorchDetector":
-            return TorchDetector
+        case "OnnxDetector":
+            return OnnxDetector
         case "YoloClassifier":
             return YoloClassifier
         case "SpeciesnetClassifier":
             return SpeciesnetClassifier
-        case "TorchClassifier":
-            return TorchClassifier
+        case "OnnxClassifier":
+            return OnnxClassifier
         case _:
             raise ValueError(
-                "config key `type` must be one of YoloDetector, SpeciesnetDetector, TorchDetector, "
-                f"YoloClassifier, SpeciesnetClassifier, TorchClassifier; got {model_type!r}"
+                "config key `type` must be one of YoloDetector, SpeciesnetDetector, OnnxDetector, "
+                f"YoloClassifier, SpeciesnetClassifier, OnnxClassifier; got {model_type!r}"
             )
 
 

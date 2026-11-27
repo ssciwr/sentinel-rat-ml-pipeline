@@ -1,7 +1,7 @@
 """Behavioural tests for the model handling module (`ml_pipeline.models.model`).
 
 Layout follows the plan's test section:
-- torch models: real pickled `.pt` files of tiny modules (tests/tiny_models.py)
+- ONNX models: tiny real graphs in local bundles (tests/tiny_models.py)
 - YOLO: the pretrained default models, downloaded once into the pytest cache
 - SpeciesNet: an SDK stub (CI must not download the ~500 MB Kaggle model), plus an opt-in
   real-model test (`RUN_SPECIESNET_INTEGRATION=1`)
@@ -11,25 +11,26 @@ Models take one in-memory RGB PIL image per `predict` call; loading files is the
 
 import os
 import socket
-import sys
 from pathlib import Path
 
 import httpx2
 import numpy as np
+import onnx
 import pytest
 import torch
 import yaml
 from huggingface_hub.errors import LocalEntryNotFoundError, OfflineModeIsEnabled
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from onnx import TensorProto, helper
 from PIL import Image, ImageOps
 from torchvision.transforms import v2
 
 from ml_pipeline.models.model import (
+    OnnxClassifier,
+    OnnxDetector,
     SpeciesnetClassifier,
     SpeciesnetDetector,
-    TorchClassifier,
-    TorchDetector,
     WeightsDownloadError,
     YoloClassifier,
     YoloDetector,
@@ -99,7 +100,7 @@ SPECIESNET_FLOOR_F32 = float(np.nextafter(np.float32(0.01), np.float32(1.0)))
 
 @pytest.fixture(scope="session")
 def data_dir(tmp_path_factory) -> Path:
-    """Session-wide directory for pickled models."""
+    """Session-wide directory for tiny model bundles."""
     return tmp_path_factory.mktemp("model_data")
 
 
@@ -108,19 +109,6 @@ def colour_images() -> list[Image.Image]:
     """Six 32x32 RGB images of distinct uniform colours, so model outputs differ per image."""
     colours = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0), (0, 255, 255), (40, 40, 40)]
     return [Image.new("RGB", (32, 32), colour) for colour in colours]
-
-
-def _save_module(module: object, path: Path) -> Path:
-    """Pickle a whole module (or any object) with torch.save, the format the pipeline loads."""
-    torch.save(module, path)
-    return path
-
-
-def _seeded(seed: int, build):
-    """Build a module under a fixed seed without changing the global RNG state of other tests."""
-    with torch.random.fork_rng():
-        torch.manual_seed(seed)
-        return build()
 
 
 def _open_rgb(path: Path) -> Image.Image:
@@ -134,56 +122,32 @@ def _open_rgb(path: Path) -> Image.Image:
 
 
 @pytest.fixture(scope="session")
-def logits_classifier_pt(data_dir) -> Path:
-    """Tiny classifier with dropout that outputs logits for the three TAXA."""
-    module = _seeded(0, lambda: tiny_models.TinyClassifier(len(TAXA)))
-    return _save_module(module, data_dir / "logits_classifier.pt")
+def colour_classifier_bundle(data_dir: Path) -> Path:
+    """A tiny ONNX classifier with an RGB-dependent probability vector."""
+    return tiny_models.write_colour_classifier(data_dir / "classifier", info=INFO, classes=TAXA)
+
+
+@pytest.fixture
+def mutable_classifier_bundle(tmp_path: Path) -> Path:
+    """Give each test its own classifier bundle to corrupt or remove files from."""
+    return tiny_models.write_colour_classifier(tmp_path / "classifier", info=INFO, classes=TAXA)
 
 
 @pytest.fixture(scope="session")
-def probability_classifier_pt(data_dir) -> Path:
-    """Tiny classifier that outputs probabilities for the three TAXA."""
-    module = _seeded(1, lambda: tiny_models.ProbabilityClassifier(len(TAXA)))
-    return _save_module(module, data_dir / "prob_classifier.pt")
+def fixed_detector_bundle(data_dir: Path) -> Path:
+    """A real ONNX graph returning DETECTOR_ROWS for each image."""
+    return tiny_models.write_constant_bundle(
+        data_dir / "detector", role="detector", info=INFO, classes=DETECTOR_LABELS, output=[DETECTOR_ROWS]
+    )
 
 
-@pytest.fixture(scope="session")
-def fixed_detector_pt(data_dir) -> Path:
-    """Tiny detector returning DETECTOR_ROWS (incl. a padding row) for every image."""
-    return _save_module(tiny_models.FixedRowsDetector(DETECTOR_ROWS), data_dir / "fixed_detector.pt")
-
-
-@pytest.fixture(scope="session")
-def colour_detector_pt(data_dir) -> Path:
-    """Tiny detector with one colour-dependent box per image."""
-    return _save_module(tiny_models.ColourDetector(), data_dir / "colour_detector.pt")
-
-
-def make_torch_classifier(model_path: Path, **overrides) -> TorchClassifier:
-    """Build a TorchClassifier with test defaults, overridable per test."""
-    kwargs = {
-        "info": INFO,
-        "model_path": model_path,
-        "preprocessing": {},
+def _onnx_config(bundle: Path, role: str, **overrides) -> dict:
+    """Select a local bundle with optional deployment setting overrides."""
+    return {
+        "type": f"Onnx{role.capitalize()}",
+        "bundle_path": str(bundle),
         "conf_limit": 0.0,
-        "classes": TAXA,
-        "apply_softmax": True,
-    }
-    kwargs.update(overrides)
-    return TorchClassifier(**kwargs)
-
-
-def make_torch_detector(model_path: Path, **overrides) -> TorchDetector:
-    """Build a TorchDetector with test defaults, overridable per test."""
-    kwargs = {
-        "info": INFO,
-        "model_path": model_path,
-        "preprocessing": {},
-        "conf_limit": 0.0,
-        "labels": DETECTOR_LABELS,
-    }
-    kwargs.update(overrides)
-    return TorchDetector(**kwargs)
+    } | overrides
 
 
 def placeholder_taxa(count: int) -> list[dict]:
@@ -239,192 +203,104 @@ def _box_coords(detections: list[Detection]) -> list[float]:
     return [c for d in detections for c in (d.bbox.x_min, d.bbox.y_min, d.bbox.x_max, d.bbox.y_max)]
 
 
-# ------------------------------------------------------------------- torch classifier
-
-
-def _raw_output(model_path: Path, image: Image.Image, *extra_transforms: v2.Transform) -> torch.Tensor:
-    """The eval-mode module's output row for one image, fed by hand (float [0, 1] tensor plus
-    `extra_transforms`): the reference the pipeline's predictions are compared with."""
-    raw = torch.load(model_path, weights_only=False).eval()
-    to_input = v2.Compose([v2.ToImage(), v2.ToDtype(torch.float32, scale=True), *extra_transforms])
-    with torch.inference_mode():
-        return raw(to_input(image).unsqueeze(0))[0]
-
-
-def test_torch_classifier_runs_in_eval_mode(logits_classifier_pt, colour_images):
-    """Dropout is inactive: predictions equal the eval-mode module's softmax output."""
-    model = make_torch_classifier(logits_classifier_pt)
-    for image in colour_images:
-        probs, _ = model.predict(image)
-        expected = torch.softmax(_raw_output(logits_classifier_pt, image), dim=0)
-        assert torch.allclose(probs, expected, atol=1e-6)
+# --------------------------------------------------------------------------- ONNX
 
 
 @PROPERTY_SETTINGS
 @given(conf_limit=st.floats(min_value=0.0, max_value=1.0, width=32))
-def test_torch_classifier_payload_invariants(logits_classifier_pt, colour_images, conf_limit):
-    """Payload: sorted descending, all >= conf_limit, taxonomy matches the output index,
-    complete w.r.t. conf_limit; softmax-ed probability vectors sum to 1."""
-    model = make_torch_classifier(logits_classifier_pt, conf_limit=conf_limit)
+def test_onnx_classifier_payload_invariants(colour_classifier_bundle, colour_images, conf_limit):
+    """A complete, ordered probability vector maps to thresholded taxonomy."""
+    model = build_model(_onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit))
     for image in colour_images:
         probs, classifications = model.predict(image)
         assert_classifier_payload(probs, classifications, TAXA, conf_limit, sum_atol=1e-5)
 
 
-def test_torch_classifier_accepts_probabilities_without_softmax(probability_classifier_pt, colour_images):
-    """With apply_softmax false the module's probabilities are used as they are."""
-    model = make_torch_classifier(probability_classifier_pt, apply_softmax=False)
-    for image in colour_images:
-        probs, _ = model.predict(image)
-        assert torch.allclose(probs, _raw_output(probability_classifier_pt, image), atol=1e-6)
+@pytest.mark.parametrize("conf_limit", [0, 1])
+def test_integer_conf_limit_is_accepted(colour_classifier_bundle, colour_images, conf_limit):
+    """YAML integer confidence limits at either endpoint are valid."""
+    probs, classifications = build_model(
+        _onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit)
+    ).predict(colour_images[0])
+    assert len(classifications) == int((probs >= conf_limit).sum())
 
 
-def test_torch_preprocessing_runs_after_tensor_conversion(probability_classifier_pt, colour_images):
-    """Configured transforms act on the float [0, 1] tensor: a `normalize` config equals
-    feeding the raw module a hand-normalised input."""
-    normalise = {"mean": [0.5, 0.5, 0.5], "std": [0.25, 0.25, 0.25]}
-    model = make_torch_classifier(
-        probability_classifier_pt, apply_softmax=False, preprocessing={"normalize": normalise}
-    )
-    for image in colour_images:
-        probs, _ = model.predict(image)
-        expected = _raw_output(probability_classifier_pt, image, v2.Normalize(**normalise))
-        assert torch.allclose(probs, expected, atol=1e-6)
-
-
-def test_torch_classifier_takes_images_of_any_size(logits_classifier_pt):
-    """One image per call: images of different sizes need no resize in the preprocessing."""
-    model = make_torch_classifier(logits_classifier_pt)
+def test_onnx_classifier_accepts_different_source_image_sizes(colour_classifier_bundle):
+    """A fixed-shape graph serves different image sizes through its configured resize."""
+    model = build_model(_onnx_config(colour_classifier_bundle, "classifier"))
     for size in [(32, 32), (48, 40), (7, 13)]:
-        probs, _ = model.predict(Image.new("RGB", size, (10, 200, 30)))
+        probs, classifications = model.predict(Image.new("RGB", size, (10, 200, 30)))
         assert probs.shape == (len(TAXA),)
-
-
-def test_torch_unimportable_model_class_raises_import_error(tmp_path):
-    """A pickled module whose defining package is not installed gives an ImportError that says so."""
-    package_dir = tmp_path / "pkg"
-    package_dir.mkdir()
-    (package_dir / "vanishing_models.py").write_text(
-        "import torch\n\nclass Vanishing(torch.nn.Module):\n    def forward(self, x):\n        return x\n"
-    )
-    with pytest.MonkeyPatch.context() as patch:
-        patch.syspath_prepend(str(package_dir))
-        import vanishing_models
-
-        path = _save_module(vanishing_models.Vanishing(), tmp_path / "vanishing.pt")
-    # the package directory is off sys.path again; forget the imported module for good
-    sys.modules.pop("vanishing_models", None)
-    with pytest.raises(ImportError, match="vanishing_models"):
-        make_torch_classifier(path)
-
-
-def test_torch_pickled_non_module_raises(data_dir):
-    """A .pt file that does not contain an nn.Module is rejected at construction."""
-    path = _save_module({"weights": torch.zeros(1)}, data_dir / "not_a_module.pt")
-    with pytest.raises(TypeError):
-        make_torch_classifier(path)
-
-
-def test_torch_preprocessing_must_produce_tensors(logits_classifier_pt, colour_images):
-    """Torch models need tensors; a config that turns them back into PIL images is a TypeError."""
-    model = make_torch_classifier(logits_classifier_pt, preprocessing={"to_pil_image": {}})
-    with pytest.raises(TypeError):
-        model.predict(colour_images[0])
-
-
-@pytest.mark.parametrize(
-    "content", [b"not a pickle at all", b"", b'{"weights": [1, 2, 3]}'], ids=["garbage", "empty", "json"]
-)
-def test_weights_that_are_no_torch_pickle_raise_value_error(tmp_path, content):
-    """A weights file that torch.load cannot unpickle (safetensors, JSON, a truncated download) is
-    an invalid config: ValueError naming the file."""
-    path = tmp_path / "weights.pt"
-    path.write_bytes(content)
-    with pytest.raises(ValueError, match="weights.pt"):
-        make_torch_classifier(path)
-
-
-def test_missing_local_weights_stay_a_file_not_found_error(tmp_path):
-    """A missing local weights file is a config error (FileNotFoundError), not a download error."""
-    with pytest.raises(FileNotFoundError):
-        make_torch_classifier(tmp_path / "missing.pt")
-
-
-# --------------------------------------------------------------------- torch detector
-
-
-def test_torch_detector_payload_labels_and_padding(fixed_detector_pt, colour_images):
-    """Detections are labelled from `labels` by class index, aligned with sorted scores;
-    zero-score padding rows are dropped even at conf_limit 0 and never raise, although
-    their boxes and class indices are invalid."""
-    model = make_torch_detector(fixed_detector_pt, conf_limit=0.0)
-    scores, detections = model.predict(colour_images[0])
-
-    assert_detector_payload(scores, detections, conf_limit=0.0)
-    assert scores.tolist() == pytest.approx([0.95, 0.6, 0.05])
-    assert [d.detected_class for d in detections] == ["human", "animal", "vehicle"]
-    assert _box_coords(detections) == pytest.approx([0.2, 0.1, 0.9, 0.8, 0.1, 0.2, 0.4, 0.5, 0.3, 0.3, 0.6, 0.6])
+        assert classifications[0].species == TAXA[1]["species"]
 
 
 @PROPERTY_SETTINGS
 @given(conf_limit=st.floats(min_value=0.0, max_value=1.0, width=32))
-def test_torch_detector_conf_limit(fixed_detector_pt, colour_images, conf_limit):
-    """Only real rows with score >= conf_limit are kept, sorted descending, scores aligned."""
-    model = make_torch_detector(fixed_detector_pt, conf_limit=conf_limit)
+def test_onnx_detector_conf_limit(fixed_detector_bundle, colour_images, conf_limit):
+    """Only real rows meeting the confidence limit are kept in descending order."""
+    model = build_model(_onnx_config(fixed_detector_bundle, "detector", conf_limit=conf_limit))
     scores, detections = model.predict(colour_images[0])
-    scores32 = torch.tensor(DETECTOR_ROWS)[:, 4]  # float32, like the pipeline's comparison
-    kept = scores32[(scores32 > 0) & (scores32 >= conf_limit)]
-    assert scores.tolist() == pytest.approx(sorted(kept.tolist(), reverse=True))
+    source_scores = [float(np.float32(score)) for _, _, _, _, score, _ in DETECTOR_ROWS]
+    expected = sorted((score for score in source_scores if score and score >= conf_limit), reverse=True)
+    assert scores.tolist() == pytest.approx(expected)
     assert_detector_payload(scores, detections, conf_limit)
 
 
-def test_torch_detector_boxes_follow_the_image(colour_detector_pt):
-    """The detector's rows depend on the image it is given: red and blue images get
-    different, correctly converted boxes and scores."""
-    model = make_torch_detector(colour_detector_pt)
-    red_scores, red = model.predict(Image.new("RGB", (32, 32), (255, 0, 0)))
-    blue_scores, blue = model.predict(Image.new("RGB", (32, 32), (0, 0, 255)))
-
-    assert red_scores.tolist() == pytest.approx([0.95])
-    assert _box_coords(red) == pytest.approx([0.1, 0.1, 0.2, 0.2])
-    assert blue_scores.tolist() == pytest.approx([0.05])
-    assert _box_coords(blue) == pytest.approx([0.1, 0.1, 0.2, 0.9])
-    assert [d.detected_class for d in red + blue] == ["animal", "animal"]
-
-
-def test_torch_detector_checks_only_kept_rows(data_dir, colour_images):
-    """A real row below conf_limit is dropped without validating its box and class index."""
+def test_onnx_detector_checks_only_kept_rows(tmp_path, colour_images):
+    """A below-threshold row does not validate the coordinates and class it discarded."""
     rows = [[0.1, 0.1, 0.5, 0.5, 0.9, 0.0], [2.0, -1.0, 0.5, 0.5, 0.3, 99.0]]
-    path = _save_module(tiny_models.FixedRowsDetector(rows), data_dir / "below_limit.pt")
-    scores, detections = make_torch_detector(path, conf_limit=0.5).predict(colour_images[0])
+    bundle = tiny_models.write_constant_bundle(
+        tmp_path / "detector", role="detector", info=INFO, classes=DETECTOR_LABELS, output=[rows]
+    )
+    scores, detections = build_model(_onnx_config(bundle, "detector", conf_limit=0.5)).predict(colour_images[0])
     assert scores.tolist() == pytest.approx([0.9])
     assert [d.detected_class for d in detections] == ["animal"]
 
 
-def test_torch_detector_number_of_rows_may_vary_between_calls(data_dir, colour_images):
-    """K may differ per call; each call returns its own rows."""
-    row_sets = [
-        [[0.1, 0.1, 0.2, 0.2, 0.9, 0.0]],
-        [[0.1, 0.1, 0.2, 0.2, 0.9, 0.0], [0.3, 0.3, 0.4, 0.4, 0.8, 1.0]],
-        [[0.1, 0.1, 0.2, 0.2, 0.9, 0.0], [0.3, 0.3, 0.4, 0.4, 0.8, 1.0], [0.5, 0.5, 0.6, 0.6, 0.7, 2.0]],
+def test_onnx_detector_number_of_rows_may_vary_between_calls(tmp_path, colour_images):
+    """A decoded graph may emit a different K depending on the image supplied."""
+    nodes = [
+        helper.make_node("GatherND", ["images", "red_pixel"], ["red"]),
+        helper.make_node("GreaterOrEqual", ["red", "cutoffs"], ["kept"]),
+        helper.make_node("Compress", ["boxes", "kept"], ["output0"], axis=1),
     ]
-    path = _save_module(tiny_models.VaryingRowsDetector(row_sets), data_dir / "varying.pt")
-    model = make_torch_detector(path)
-    counts = [len(model.predict(image)[1]) for image in colour_images[:3]]
-    assert counts == [1, 2, 3]
+    initializers = [
+        helper.make_tensor("red_pixel", TensorProto.INT64, [1, 4], [0, 0, 0, 0]),
+        helper.make_tensor("cutoffs", TensorProto.FLOAT, [2], [0.0, 0.5]),
+        helper.make_tensor("boxes", TensorProto.FLOAT, [1, 2, 6], DETECTOR_ROWS[0] + DETECTOR_ROWS[1]),
+    ]
+    bundle = tiny_models.write_bundle(
+        tmp_path / "dynamic",
+        role="detector",
+        info=INFO,
+        classes=DETECTOR_LABELS,
+        nodes=nodes,
+        initializers=initializers,
+        output_shape=[1, None, 6],
+    )
+    model = build_model(_onnx_config(bundle, "detector"))
+
+    _, red = model.predict(colour_images[0])
+    _, blue = model.predict(colour_images[2])
+
+    assert [d.detected_class for d in red] == ["human", "animal"]
+    assert [d.detected_class for d in blue] == ["animal"]
+    assert _box_coords(red) == pytest.approx(DETECTOR_ROWS[1][:4] + DETECTOR_ROWS[0][:4])
+    assert _box_coords(blue) == pytest.approx(DETECTOR_ROWS[0][:4])
 
 
-def test_label_map_renames_mapped_labels_only(fixed_detector_pt, colour_images):
-    """Mapped labels are renamed; unmapped labels are returned verbatim."""
-    model = make_torch_detector(fixed_detector_pt, label_map={"animal": "rodent", "vehicle": "car"})
-    _, detections = model.predict(colour_images[0])
+def test_label_map_renames_mapped_labels_only(fixed_detector_bundle, colour_images):
+    """Mapped labels are renamed and unmapped labels stay verbatim."""
+    config = _onnx_config(fixed_detector_bundle, "detector", label_map={"animal": "rodent", "vehicle": "car"})
+    _, detections = build_model(config).predict(colour_images[0])
     assert [d.detected_class for d in detections] == ["human", "rodent", "car"]
 
 
-def test_label_map_with_unknown_label_raises(fixed_detector_pt):
-    """A label_map key the model cannot emit (e.g. a typo) is an error, not a silent no-op."""
+def test_label_map_with_unknown_label_raises(fixed_detector_bundle):
+    """A typo that names a label the model cannot emit is rejected."""
+    config = _onnx_config(fixed_detector_bundle, "detector", label_map={"anmal": "rodent"})
     with pytest.raises(ValueError, match="anmal"):
-        make_torch_detector(fixed_detector_pt, label_map={"anmal": "rodent"})
+        build_model(config)
 
 
 @pytest.mark.parametrize(
@@ -437,102 +313,73 @@ def test_label_map_with_unknown_label_raises(fixed_detector_pt):
         ({"": "animal"}, ValueError),
     ],
 )
-def test_invalid_label_map_fails_before_download(hub_stub, label_map, error):
-    """label_map must map non-empty strings to non-empty strings; checked before any weights."""
+def test_invalid_onnx_label_map_raises(fixed_detector_bundle, label_map, error):
+    """A label map accepts only non-empty strings as keys and values."""
     with pytest.raises(error):
-        TorchDetector(
-            info=INFO,
-            hf_repo="org/repo",
-            hf_filename="det.pt",
-            preprocessing={},
-            conf_limit=0.1,
-            labels=DETECTOR_LABELS,
-            label_map=label_map,
-        )
-    assert hub_stub == []
+        build_model(_onnx_config(fixed_detector_bundle, "detector", label_map=label_map))
 
 
 @pytest.mark.parametrize(
-    ("labels", "error"),
+    "output",
     [
-        ([], ValueError),
-        (["animal", "animal"], ValueError),
-        (["animal", ""], ValueError),
-        (["animal", 1], TypeError),
-        ("animal", TypeError),
+        [[[0.2], [0.3], [0.5]]],
+        [[0.2, 0.3, 0.5], [0.2, 0.3, 0.5]],
+        [[0.5, 0.5]],
+        [[0.5, 0.5, 0.5]],
+        [[1.5, -0.5, 0.0]],
+        [[float("nan"), 0.5, 0.5]],
     ],
+    ids=["rank", "batch", "class_count", "not_normalized", "range", "nan"],
 )
-def test_invalid_torch_detector_labels_fail_before_download(hub_stub, labels, error):
-    """labels must be a non-empty list of unique, non-empty strings; checked before any weights."""
-    with pytest.raises(error):
-        TorchDetector(
-            info=INFO,
-            hf_repo="org/repo",
-            hf_filename="det.pt",
-            preprocessing={},
-            conf_limit=0.1,
-            labels=labels,
-        )
-    assert hub_stub == []
-
-
-def test_torch_detector_requires_labels(fixed_detector_pt):
-    """TorchDetector has no default label set."""
-    with pytest.raises(TypeError):
-        TorchDetector(info=INFO, model_path=fixed_detector_pt, preprocessing={}, conf_limit=0.1)
-
-
-# ------------------------------------------------------------- torch contract checks
-
-
-@pytest.mark.parametrize(
-    ("mode", "apply_softmax"),
-    [
-        ("tuple", True),
-        ("rank3", True),
-        ("batch", True),
-        ("width", True),
-        ("not_normalised", False),
-        ("out_of_range", False),
-        ("nan", False),
-        ("nan", True),
-    ],
-)
-def test_torch_classifier_contract_violations_raise(data_dir, colour_images, mode, apply_softmax):
-    """Every violation of the classifier output contract raises a ValueError."""
-    path = _save_module(tiny_models.ContractBreaker(mode, width=len(TAXA)), data_dir / f"cls_{mode}.pt")
-    model = make_torch_classifier(path, apply_softmax=apply_softmax)
+def test_onnx_classifier_contract_violations_raise(tmp_path, colour_images, output):
+    """The classifier refuses invalid tensor shapes and probability vectors."""
+    bundle = tiny_models.write_constant_bundle(
+        tmp_path / "classifier", role="classifier", info=INFO, classes=TAXA, output=output
+    )
     with pytest.raises(ValueError):
-        model.predict(colour_images[0])
+        build_model(_onnx_config(bundle, "classifier")).predict(colour_images[0])
 
 
 @pytest.mark.parametrize(
-    "mode",
+    "output",
     [
-        "det_tuple",
-        "det_rank2",
-        "det_five_columns",
-        "det_batch",
-        "det_score_range",
-        "det_score_nan",
-        "det_score_negative",
-        "det_box_range",
-        "det_box_inverted",
-        "det_box_inverted_y",
-        "det_class_fraction",
-        "det_class_negative",
-        "det_class_too_large",
+        [[0.1, 0.1, 0.5, 0.5, 0.9, 0.0]],
+        [[[0.1, 0.1, 0.5, 0.5, 0.9]]],
+        [[[0.1, 0.1, 0.5, 0.5, 0.9, 0.0]], [[0.1, 0.1, 0.5, 0.5, 0.9, 0.0]]],
+        [[[0.1, 0.1, 0.5, 0.5, 1.5, 0.0]]],
+        [[[0.1, 0.1, 0.5, 0.5, float("nan"), 0.0]]],
+        [[[0.1, 0.1, 0.5, 0.5, -0.5, 0.0]]],
+        [[[0.1, 0.1, 1.5, 0.5, 0.9, 0.0]]],
+        [[[0.6, 0.1, 0.5, 0.5, 0.9, 0.0]]],
+        [[[0.1, 0.6, 0.5, 0.5, 0.9, 0.0]]],
+        [[[0.1, 0.1, 0.5, 0.5, 0.9, 0.5]]],
+        [[[0.1, 0.1, 0.5, 0.5, 0.9, -1.0]]],
+        [[[0.1, 0.1, 0.5, 0.5, 0.9, 99.0]]],
+    ],
+    ids=[
+        "rank", "columns", "batch", "score_range", "score_nan", "score_negative", "box_range",
+        "inverted_x", "inverted_y", "class_fraction", "class_negative", "class_too_large",
     ],
 )
-def test_torch_detector_contract_violations_raise(data_dir, colour_images, mode):
-    """Every violation of the detector output contract raises a ValueError."""
-    path = _save_module(tiny_models.ContractBreaker(mode), data_dir / f"det_{mode}.pt")
-    model = make_torch_detector(path, conf_limit=0.25)
+def test_onnx_detector_contract_violations_raise(tmp_path, colour_images, output):
+    """The detector refuses invalid tensor shapes, scores, boxes, and classes."""
+    bundle = tiny_models.write_constant_bundle(
+        tmp_path / "detector", role="detector", info=INFO, classes=DETECTOR_LABELS, output=output
+    )
     with pytest.raises(ValueError):
-        model.predict(colour_images[0])
+        build_model(_onnx_config(bundle, "detector", conf_limit=0.25)).predict(colour_images[0])
 
 
 # ------------------------------------------------------------------ predict input
+
+
+@pytest.fixture
+def onnx_models(colour_classifier_bundle, fixed_detector_bundle):
+    """Build both backends to check the shared public prediction contract."""
+    return [
+        build_model(_onnx_config(colour_classifier_bundle, "classifier")),
+        build_model(_onnx_config(fixed_detector_bundle, "detector")),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -545,17 +392,17 @@ def test_torch_detector_contract_violations_raise(data_dir, colour_images, mode)
         torch.zeros(3, 8, 8),
     ],
 )
-def test_predict_takes_one_pil_image(logits_classifier_pt, fixed_detector_pt, not_an_image):
-    """predict takes exactly one PIL image: lists, paths, arrays and tensors are TypeErrors."""
-    for model in [make_torch_classifier(logits_classifier_pt), make_torch_detector(fixed_detector_pt)]:
+def test_predict_takes_one_pil_image(onnx_models, not_an_image):
+    """Lists, paths, arrays and tensors are rejected by the predict interface."""
+    for model in onnx_models:
         with pytest.raises(TypeError):
             model.predict(not_an_image)
 
 
 @pytest.mark.parametrize("mode", ["L", "RGBA", "P"])
-def test_predict_rejects_non_rgb_images(logits_classifier_pt, fixed_detector_pt, mode):
-    """Models expect RGB input; converting is the caller's job."""
-    for model in [make_torch_classifier(logits_classifier_pt), make_torch_detector(fixed_detector_pt)]:
+def test_predict_rejects_non_rgb_images(onnx_models, mode):
+    """Image conversion is the caller's job."""
+    for model in onnx_models:
         with pytest.raises(ValueError):
             model.predict(Image.new(mode, (8, 8)))
 
@@ -644,154 +491,168 @@ def test_build_transform_rejects_non_mapping_node(preprocessing):
         build_transform(preprocessing)
 
 
-# --------------------------------------------------------- constructor validation
+# --------------------------------------------------------- configuration validation
 
 
-def test_model_info_is_kept(logits_classifier_pt, fixed_detector_pt):
-    """The configured info is available as a ModelInfo, for the API response."""
-    assert make_torch_classifier(logits_classifier_pt).info == ModelInfo(**INFO)
-    assert make_torch_detector(fixed_detector_pt).info == ModelInfo(**INFO)
+@pytest.mark.parametrize("role", ["classifier", "detector"])
+def test_model_info_is_kept(role, colour_classifier_bundle, fixed_detector_bundle):
+    """The manifest describes the model that runs in the API response."""
+    bundle = colour_classifier_bundle if role == "classifier" else fixed_detector_bundle
+    assert build_model(_onnx_config(bundle, role)).info == ModelInfo(**INFO)
 
 
-def test_missing_info_raises(logits_classifier_pt):
-    """info is required: the response must name the model that ran."""
-    with pytest.raises(TypeError):
-        TorchClassifier(
-            model_path=logits_classifier_pt, preprocessing={}, conf_limit=0.1, classes=TAXA, apply_softmax=True
-        )
+@pytest.mark.parametrize("key", ["info", "preprocessing", "classes", "calibration"])
+def test_onnx_model_requires_manifest_keys(mutable_classifier_bundle, key):
+    """Required metadata and preprocessing keys cannot be omitted."""
+    config = mutable_classifier_bundle / "config.yaml"
+    manifest = read_config(config)
+    del manifest[key]
+    _write_config(config, manifest)
+    with pytest.raises(ValueError, match=key):
+        build_model(_onnx_config(mutable_classifier_bundle, "classifier"))
 
 
-@pytest.mark.parametrize("info", [{}, {"version": "1"}, "tiny-model", {"name": "x", "verison": "1"}])
-def test_invalid_info_fails_before_download(hub_stub, info):
-    """info must be a valid ModelInfo (a mapping with a name, no misspelled keys); checked
-    before any weights."""
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("info", {}),
+        ("info", {"version": "1"}),
+        ("info", "tiny-model"),
+        ("info", {"name": "x", "verison": "1"}),
+        ("classes", "Rattus"),
+        ("classes", {"genus": "Rattus"}),
+        ("classes", 3),
+        ("classes", []),
+        ("classes", [{"genus": ["Rattus"]}]),
+        ("classes", [{"genus": "Rattus", "specis": "norvegicus"}]),
+    ],
+    ids=[
+        "empty_info", "missing_name", "string_info", "misspelled_info",
+        "string_classes", "mapping_classes", "scalar_classes", "empty_classes", "non_string_genus",
+        "misspelled_taxon_key",
+    ],
+)
+def test_onnx_model_rejects_malformed_metadata(mutable_classifier_bundle, key, value):
+    """Invalid model identity or taxonomy is rejected at build time."""
+    path = mutable_classifier_bundle / "config.yaml"
+    _write_config(path, read_config(path) | {key: value})
+    with pytest.raises((ValueError, TypeError)):
+        build_model(_onnx_config(mutable_classifier_bundle, "classifier"))
+
+
+@pytest.mark.parametrize("classes", [[], ["animal", "animal"], ["animal", ""], ["animal", 1], "animal"])
+def test_onnx_detector_requires_valid_labels(tmp_path, classes):
+    """Detector labels must be distinct, non-empty strings."""
+    bundle = tiny_models.write_constant_bundle(
+        tmp_path / "detector", role="detector", info=INFO, classes=classes, output=[DETECTOR_ROWS]
+    )
+    with pytest.raises((ValueError, TypeError)):
+        build_model(_onnx_config(bundle, "detector"))
+
+
+def test_onnx_selector_rejects_a_bundle_for_the_other_role(fixed_detector_bundle):
+    """A classifier selector cannot load a detector bundle."""
+    with pytest.raises(ValueError, match="(?i)role|classifier|detector"):
+        build_model(_onnx_config(fixed_detector_bundle, "classifier"))
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        [{"name": "Resize", "args": [[2, 2]]}],
+        [{"name": "PILToTensor"}, {"name": "Resize", "args": [[2, 2]]}],
+        [
+            {"name": "PILToTensor"},
+            {"name": "ToDtype", "args": ["float32"], "kwargs": {"scale": True}},
+            {"name": "Resize", "args": [[3, 2]]},
+        ],
+    ],
+    ids=["pil_image", "uint8_tensor", "wrong_size"],
+)
+def test_onnx_model_rejects_preprocessing_outputs_that_do_not_match_the_input(
+    mutable_classifier_bundle, colour_images, recipe
+):
+    """The preprocessed tensor must match the graph input without implicit conversions."""
+    path = mutable_classifier_bundle / "config.yaml"
+    _write_config(path, read_config(path) | {"preprocessing": recipe})
+    with pytest.raises((TypeError, ValueError), match="(?i)tensor|input|shape|dtype"):
+        build_model(_onnx_config(mutable_classifier_bundle, "classifier")).predict(colour_images[0])
+
+
+def test_onnx_rejects_an_external_tensor_sidecar(tmp_path):
+    """A graph using separate ONNX tensor data is outside the three-file bundle format."""
+    bundle = tiny_models.write_constant_bundle(
+        tmp_path / "detector", role="detector", info=INFO, classes=DETECTOR_LABELS, output=[DETECTOR_ROWS]
+    )
+    path = bundle / "model.onnx"
+    onnx.save_model(
+        onnx.load(path), path, save_as_external_data=True, location="tensor.data", size_threshold=0
+    )
+    assert (bundle / "tensor.data").is_file()
+    with pytest.raises(ValueError, match="(?i)external"):
+        build_model(_onnx_config(bundle, "detector"))
+
+
+@pytest.mark.parametrize("content", [b"not an ONNX graph", b"", b'{"weights": [1, 2, 3]}'])
+def test_invalid_onnx_graph_is_a_config_error(mutable_classifier_bundle, content):
+    """Invalid model bytes are rejected when the bundle is loaded."""
+    (mutable_classifier_bundle / "model.onnx").write_bytes(content)
     with pytest.raises(ValueError):
-        TorchClassifier(
-            info=info,
-            hf_repo="org/repo",
-            hf_filename="cls.pt",
-            preprocessing={},
-            conf_limit=0.1,
-            classes=TAXA,
-            apply_softmax=True,
-        )
-    assert hub_stub == []
+        build_model(_onnx_config(mutable_classifier_bundle, "classifier"))
 
 
-def test_missing_preprocessing_raises(logits_classifier_pt):
-    """The preprocessing node is required."""
-    with pytest.raises(TypeError):
-        TorchClassifier(info=INFO, model_path=logits_classifier_pt, conf_limit=0.1, classes=TAXA, apply_softmax=True)
-
-
-def test_torch_classifier_requires_apply_softmax(logits_classifier_pt):
-    """apply_softmax has no default: logits vs probabilities must be stated."""
-    with pytest.raises(TypeError):
-        TorchClassifier(info=INFO, model_path=logits_classifier_pt, preprocessing={}, conf_limit=0.1, classes=TAXA)
-
-
-def test_torch_classifier_requires_classes(logits_classifier_pt):
-    """classes has no default: every output index needs its taxonomy."""
-    with pytest.raises(TypeError):
-        TorchClassifier(
-            info=INFO, model_path=logits_classifier_pt, preprocessing={}, conf_limit=0.1, apply_softmax=True
-        )
-
-
-@pytest.mark.parametrize("classes", ["Rattus", {"genus": "Rattus"}, 3])
-def test_non_list_classes_fail_before_download(hub_stub, classes):
-    """classes must be a list of taxonomy entries (a single mapping or string is an error)."""
-    with pytest.raises(TypeError):
-        TorchClassifier(
-            info=INFO,
-            hf_repo="org/repo",
-            hf_filename="cls.pt",
-            preprocessing={},
-            conf_limit=0.1,
-            classes=classes,
-            apply_softmax=True,
-        )
-    assert hub_stub == []
+def test_missing_local_graph_stays_a_file_not_found_error(mutable_classifier_bundle):
+    """A missing local graph is a config error rather than a Hub download error."""
+    (mutable_classifier_bundle / "model.onnx").unlink()
+    with pytest.raises(FileNotFoundError):
+        build_model(_onnx_config(mutable_classifier_bundle, "classifier"))
 
 
 def test_yolo_classifier_requires_classes(tmp_path):
-    """classes has no default for YOLO classifiers either (checked before any weights)."""
+    """Classes have no default for YOLO classifiers either (checked before any weights)."""
     with pytest.raises(TypeError):
         YoloClassifier(info=INFO, model_path=tmp_path / "missing.pt", preprocessing={}, conf_limit=0.1)
 
 
-@pytest.mark.parametrize("conf_limit", [0, 1])
-def test_integer_conf_limit_is_accepted(logits_classifier_pt, colour_images, conf_limit):
-    """YAML `conf_limit: 0` / `1` are ints; they are valid limits (at 1, typically nothing is kept)."""
-    probs, classifications = make_torch_classifier(logits_classifier_pt, conf_limit=conf_limit).predict(
-        colour_images[0]
-    )
-    assert len(classifications) == int((probs >= conf_limit).sum())
-
-
-def test_batch_size_is_not_an_argument(logits_classifier_pt):
-    """There is no batching: batch_size is an unknown argument."""
-    with pytest.raises(TypeError):
-        make_torch_classifier(logits_classifier_pt, batch_size=4)
-
-
-def test_model_path_and_hf_repo_together_raise(logits_classifier_pt, hub_stub):
-    """Weights come from exactly one source."""
-    with pytest.raises(ValueError):
-        make_torch_classifier(logits_classifier_pt, hf_repo="org/repo", hf_filename="m.pt")
-    assert hub_stub == []
-
-
-@pytest.mark.parametrize("model_class", [TorchClassifier, TorchDetector, YoloClassifier, YoloDetector])
+@pytest.mark.parametrize("model_class", [YoloClassifier, YoloDetector])
 def test_neither_model_path_nor_hf_repo_raises(model_class):
     """Without a default (only SpeciesNet has one), a weights source is required."""
     kwargs = {"info": INFO, "preprocessing": {}, "conf_limit": 0.1}
-    if model_class in (TorchClassifier, YoloClassifier):
+    if model_class is YoloClassifier:
         kwargs["classes"] = TAXA
-    if model_class is TorchClassifier:
-        kwargs["apply_softmax"] = True
-    if model_class is TorchDetector:
-        kwargs["labels"] = DETECTOR_LABELS
     with pytest.raises(ValueError):
         model_class(**kwargs)
 
 
-def test_hf_repo_without_filename_raises(hub_stub):
-    """A Hub download needs the file name."""
-    with pytest.raises(ValueError):
-        TorchClassifier(
-            info=INFO, hf_repo="org/repo", preprocessing={}, conf_limit=0.1, classes=TAXA, apply_softmax=True
-        )
-    assert hub_stub == []
-
-
-@pytest.mark.parametrize("stray", [{"hf_filename": "m.pt"}, {"hf_revision": "v1"}])
-def test_hub_arguments_without_hf_repo_raise(logits_classifier_pt, hub_stub, stray):
-    """hf_filename / hf_revision next to a local model_path are errors, not silently ignored."""
-    with pytest.raises(ValueError):
-        make_torch_classifier(logits_classifier_pt, **stray)
-    assert hub_stub == []
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"hf_repo": "org/repository"},
+        {"hf_repo": "org/repository", "hf_revision": "main"},
+        {"hf_repo": "org/repository", "hf_revision": "a" * 40, "bundle_path": "/tmp/unused"},
+        {"hf_revision": "a" * 40, "bundle_path": "/tmp/unused"},
+    ],
+    ids=["neither_source", "missing_revision", "floating_revision", "two_sources", "revision_without_repo"],
+)
+def test_onnx_selector_rejects_invalid_sources(options):
+    """A deployment selects exactly one local bundle or pinned Hub revision."""
+    with pytest.raises((ValueError, TypeError)):
+        build_model({"type": "OnnxClassifier", "conf_limit": 0.1} | options)
 
 
 @pytest.mark.parametrize("conf_limit", [-0.1, 1.1, float("nan")])
-def test_conf_limit_outside_unit_interval_raises(logits_classifier_pt, conf_limit):
-    """conf_limit must lie in [0, 1]."""
+def test_conf_limit_outside_unit_interval_raises(colour_classifier_bundle, conf_limit):
+    """Confidence limits must lie in [0, 1]."""
     with pytest.raises(ValueError):
-        make_torch_classifier(logits_classifier_pt, conf_limit=conf_limit)
+        build_model(_onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit))
 
 
 @pytest.mark.parametrize("conf_limit", ["0.5", None, True])
-def test_non_numeric_conf_limit_raises(logits_classifier_pt, conf_limit):
-    """conf_limit must be a number (bool is rejected explicitly)."""
+def test_non_numeric_conf_limit_raises(colour_classifier_bundle, conf_limit):
+    """Strings and bools cannot be used as confidence limits."""
     with pytest.raises(TypeError):
-        make_torch_classifier(logits_classifier_pt, conf_limit=conf_limit)
-
-
-@pytest.mark.parametrize("apply_softmax", ["yes", 1, None])
-def test_non_bool_apply_softmax_raises(logits_classifier_pt, apply_softmax):
-    """apply_softmax must be true or false."""
-    with pytest.raises(TypeError):
-        make_torch_classifier(logits_classifier_pt, apply_softmax=apply_softmax)
+        build_model(_onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit))
 
 
 # ---------------------------------------------------------------------- config files
@@ -799,25 +660,13 @@ def test_non_bool_apply_softmax_raises(logits_classifier_pt, apply_softmax):
 
 def _write_config(path: Path, config) -> Path:
     """Dump a config object to a YAML file."""
-    path.write_text(yaml.safe_dump(config))
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
     return path
 
 
-def _classifier_kwargs(model_path: Path) -> dict:
-    """Complete TorchClassifier keyword arguments (a config file adds `type`)."""
-    return {
-        "info": INFO,
-        "model_path": str(model_path),
-        "preprocessing": {"resize": {"size": [16, 16], "antialias": True}},
-        "conf_limit": 0.1,
-        "classes": TAXA,
-        "apply_softmax": True,
-    }
-
-
-def test_read_config_returns_the_mapping(logits_classifier_pt, tmp_path):
-    """read_config parses a YAML config into its mapping, `type` included."""
-    config = {"type": "TorchClassifier"} | _classifier_kwargs(logits_classifier_pt)
+def test_read_config_returns_the_mapping(colour_classifier_bundle, tmp_path):
+    """Read a YAML selector as its original mapping including type."""
+    config = _onnx_config(colour_classifier_bundle, "classifier")
     assert read_config(_write_config(tmp_path / "cls.yaml", config)) == config
 
 
@@ -828,56 +677,55 @@ def test_read_config_non_mapping_top_level_raises(tmp_path, content):
         read_config(_write_config(tmp_path / "cls.yaml", content))
 
 
-def test_build_model_from_a_mapping(logits_classifier_pt, colour_images):
-    """build_model builds the class named in `type` from an in-memory config, without
-    changing the caller's mapping."""
-    config = {"type": "TorchClassifier"} | _classifier_kwargs(logits_classifier_pt)
+def test_build_model_from_a_mapping(colour_classifier_bundle, colour_images):
+    """Build the selected class without changing the caller's mapping."""
+    config = _onnx_config(colour_classifier_bundle, "classifier")
     original = dict(config)
 
     model = build_model(config)
 
-    assert type(model) is TorchClassifier
+    assert type(model) is OnnxClassifier
     assert config == original
     probs, _ = model.predict(colour_images[0])
     assert probs.shape == (len(TAXA),)
 
 
-@pytest.mark.parametrize("config", [["type", "TorchClassifier"], "TorchClassifier", None])
+@pytest.mark.parametrize("config", [["type", "OnnxClassifier"], "OnnxClassifier", None])
 def test_build_model_non_mapping_raises(config):
     """An in-memory config must be a mapping."""
     with pytest.raises(TypeError):
         build_model(config)
 
 
-def test_weights_describe_a_local_model_path(logits_classifier_pt):
-    """A model built from a local file names that file as its weights."""
-    assert make_torch_classifier(logits_classifier_pt).weights == str(logits_classifier_pt)
+def test_weights_describe_a_local_graph_path(colour_classifier_bundle):
+    """A local bundle names its graph file as its weights."""
+    model = build_model(_onnx_config(colour_classifier_bundle, "classifier"))
+    assert model.weights == str(colour_classifier_bundle / "model.onnx")
 
 
 @pytest.mark.parametrize(
     ("model_type", "model_class"),
-    [("TorchDetector", TorchDetector), ("SpeciesnetClassifier", SpeciesnetClassifier), ("YoloDetector", YoloDetector)],
+    [("OnnxDetector", OnnxDetector), ("SpeciesnetClassifier", SpeciesnetClassifier), ("YoloDetector", YoloDetector)],
 )
 def test_model_class_of_names_the_class_without_building(model_type, model_class):
-    """The class a config names is known without loading anything (the other keys may be invalid)."""
+    """The class a config names is known without loading its model."""
     assert model_class_of({"type": model_type, "model_path": "/nonexistent.pt"}) is model_class
 
 
 @pytest.mark.parametrize(("config", "error"), [({}, ValueError), ({"type": "ResNet"}, ValueError), ([], TypeError)])
 def test_model_class_of_rejects_unknown_or_missing_types(config, error):
-    """A config without a known `type` (or no mapping at all) names no class."""
+    """A config without a known type (or no mapping at all) names no class."""
     with pytest.raises(error):
         model_class_of(config)
 
 
-def test_load_model_matches_keyword_construction(logits_classifier_pt, colour_images, tmp_path):
-    """A model loaded from a config file is of the class named in `type` and predicts exactly
-    like one built from the same kwargs."""
-    kwargs = _classifier_kwargs(logits_classifier_pt)
-    from_file = load_model(_write_config(tmp_path / "cls.yaml", {"type": "TorchClassifier"} | kwargs))
-    from_kwargs = TorchClassifier(**kwargs)
+def test_load_model_matches_keyword_construction(colour_classifier_bundle, colour_images, tmp_path):
+    """A file selector and direct construction produce the same predictions on real images."""
+    config = _onnx_config(colour_classifier_bundle, "classifier")
+    from_file = load_model(_write_config(tmp_path / "cls.yaml", config))
+    from_kwargs = OnnxClassifier(bundle_path=colour_classifier_bundle, conf_limit=config["conf_limit"])
 
-    assert type(from_file) is TorchClassifier
+    assert type(from_file) is OnnxClassifier
     assert from_file.info == from_kwargs.info
     for image in colour_images:
         probs_file, payload_file = from_file.predict(image)
@@ -886,19 +734,11 @@ def test_load_model_matches_keyword_construction(logits_classifier_pt, colour_im
         assert payload_file == payload_kwargs
 
 
-def test_load_model_builds_a_torch_detector(fixed_detector_pt, colour_images, tmp_path):
-    """`type: TorchDetector` builds a detector from the remaining keys."""
-    config = {
-        "type": "TorchDetector",
-        "info": INFO,
-        "model_path": str(fixed_detector_pt),
-        "preprocessing": {},
-        "conf_limit": 0.5,
-        "labels": DETECTOR_LABELS,
-        "label_map": {"human": "person"},
-    }
+def test_load_model_builds_an_onnx_detector(fixed_detector_bundle, colour_images, tmp_path):
+    """A detector config builds a functional ONNX detector with the supplied label map."""
+    config = _onnx_config(fixed_detector_bundle, "detector", conf_limit=0.5, label_map={"human": "person"})
     model = load_model(_write_config(tmp_path / "det.yaml", config))
-    assert type(model) is TorchDetector
+    assert type(model) is OnnxDetector
     _, detections = model.predict(colour_images[0])
     assert [d.detected_class for d in detections] == ["person", "animal"]
 
@@ -911,40 +751,30 @@ def test_load_model_builds_speciesnet(speciesnet_stub, tmp_path):
     assert speciesnet_stub.instances[-1].model_name == SPECIESNET_V403B
 
 
-def test_load_model_with_null_preprocessing_node(logits_classifier_pt, colour_images, tmp_path):
-    """A bare `preprocessing:` (YAML null) counts as an empty node."""
-    path = tmp_path / "cls.yaml"
-    path.write_text(
-        f"type: TorchClassifier\nmodel_path: {logits_classifier_pt}\npreprocessing:\nconf_limit: 0.1\n"
-        "apply_softmax: true\n" + yaml.safe_dump({"info": INFO, "classes": TAXA})
-    )
-    probs, _ = load_model(path).predict(colour_images[0])
-    assert probs.shape == (len(TAXA),)
-
-
-@pytest.mark.parametrize("model_type", [None, "ResNet", "torchclassifier", "ModelBase", 3])
-def test_load_model_unknown_or_missing_type_raises(logits_classifier_pt, tmp_path, model_type):
-    """`type` must name one of the model classes exactly."""
-    config = _classifier_kwargs(logits_classifier_pt)
-    if model_type is not None:
+@pytest.mark.parametrize("model_type", [None, "ResNet", "onnxclassifier", "ModelBase", 3])
+def test_load_model_unknown_or_missing_type_raises(colour_classifier_bundle, tmp_path, model_type):
+    """Type must name one of the model classes exactly."""
+    config = _onnx_config(colour_classifier_bundle, "classifier")
+    if model_type is None:
+        del config["type"]
+    else:
         config["type"] = model_type
     with pytest.raises(ValueError):
         load_model(_write_config(tmp_path / "cls.yaml", config))
 
 
-@pytest.mark.parametrize("removed", ["preprocessing", "info"])
-def test_load_model_missing_required_key_raises(logits_classifier_pt, tmp_path, removed):
-    """Required keys are required in config files, too."""
-    config = {"type": "TorchClassifier"} | _classifier_kwargs(logits_classifier_pt)
-    del config[removed]
+def test_load_model_missing_required_key_raises(colour_classifier_bundle, tmp_path):
+    """A deployment selector must provide a confidence limit."""
+    config = _onnx_config(colour_classifier_bundle, "classifier")
+    del config["conf_limit"]
     with pytest.raises(TypeError):
         load_model(_write_config(tmp_path / "cls.yaml", config))
 
 
-@pytest.mark.parametrize("extra", [{"learning_rate": 0.1}, {"batch_size": 4}])
-def test_load_model_unknown_key_raises(logits_classifier_pt, tmp_path, extra):
-    """Unknown config keys are errors, not silently ignored."""
-    config = {"type": "TorchClassifier"} | _classifier_kwargs(logits_classifier_pt) | extra
+@pytest.mark.parametrize("extra", [{"learning_rate": 0.1}, {"batch_size": 4}, {"apply_softmax": True}])
+def test_load_model_unknown_key_raises(colour_classifier_bundle, tmp_path, extra):
+    """Unknown and retired settings are errors."""
+    config = _onnx_config(colour_classifier_bundle, "classifier") | extra
     with pytest.raises(TypeError):
         load_model(_write_config(tmp_path / "cls.yaml", config))
 
@@ -953,13 +783,13 @@ def test_load_model_unknown_key_raises(logits_classifier_pt, tmp_path, extra):
 
 
 @pytest.fixture
-def hub_stub(monkeypatch, logits_classifier_pt):
-    """Replace hf_hub_download; record calls and return the local tiny classifier."""
+def hub_stub(monkeypatch, tmp_path):
+    """Record calls to the external Hub file downloader without hitting the network."""
     calls = []
 
     def fake_hf_hub_download(repo_id, filename, revision=None, **kwargs):
         calls.append({"repo_id": repo_id, "filename": filename, "revision": revision})
-        return str(logits_classifier_pt)
+        return str(tmp_path / filename)
 
     monkeypatch.setattr("ml_pipeline.models.model.hf_hub_download", fake_hf_hub_download)
     return calls
@@ -991,51 +821,27 @@ def test_failing_hub_download_raises_weights_download_error(monkeypatch, error):
     assert not issubclass(WeightsDownloadError, OSError)
 
 
-@pytest.mark.parametrize(
-    ("revision", "weights"),
-    [(None, "hf:org/rodent-models/weights/classifier.pt"), ("v1.2", "hf:org/rodent-models/weights/classifier.pt@v1.2")],
-)
-def test_hf_download_is_used_and_loaded(hub_stub, colour_images, revision, weights):
-    """HF args are forwarded to hf_hub_download, the downloaded file is loaded, and the model
-    names repo, file and (if given) revision as its weights."""
-    model = TorchClassifier(
-        info=INFO,
-        hf_repo="org/rodent-models",
-        hf_filename="weights/classifier.pt",
-        hf_revision=revision,
-        preprocessing={},
-        conf_limit=0.1,
-        classes=TAXA,
-        apply_softmax=True,
-    )
+@pytest.mark.parametrize("revision", [None, "v1.2"])
+def test_hf_download_uses_configured_repo_file_and_revision(hub_stub, tmp_path, revision):
+    """Legacy file downloads forward the configured repository, filename and revision."""
+    path = resolve_weights(None, "org/rodent-models", "weights/classifier.pt", revision)
     assert hub_stub == [{"repo_id": "org/rodent-models", "filename": "weights/classifier.pt", "revision": revision}]
-    assert model.weights == weights
-    probs, _ = model.predict(colour_images[0])
-    assert probs.shape == (len(TAXA),)
+    assert path == tmp_path / "weights/classifier.pt"
 
 
 @pytest.mark.parametrize(
-    "bad_args",
+    ("local", "repo", "filename", "revision"),
     [
-        {"preprocessing": {"no_such_transform": {}}},
-        {"classes": [{"genus": ["Rattus"]}]},  # genus must be a string
-        {"classes": [{"genus": "Rattus", "specis": "norvegicus"}]},  # misspelled key
-        {"classes": []},  # a classifier needs at least one class
+        ("model.pt", "org/repo", "model.pt", None),
+        (None, "org/repo", None, None),
+        ("model.pt", None, "other.pt", None),
+        ("model.pt", None, None, "v1"),
     ],
 )
-def test_invalid_config_fails_before_download(hub_stub, bad_args):
-    """Config errors surface before any weights are resolved or downloaded."""
-    kwargs = {
-        "info": INFO,
-        "hf_repo": "org/rodent-models",
-        "hf_filename": "weights/classifier.pt",
-        "preprocessing": {},
-        "conf_limit": 0.1,
-        "classes": TAXA,
-        "apply_softmax": True,
-    } | bad_args
+def test_invalid_legacy_weight_sources_fail_before_download(hub_stub, local, repo, filename, revision):
+    """Conflicting and incomplete single-file selectors do not contact the Hub."""
     with pytest.raises(ValueError):
-        TorchClassifier(**kwargs)
+        resolve_weights(local, repo, filename, revision)
     assert hub_stub == []
 
 
@@ -1049,16 +855,10 @@ def _assert_ordinary_tensor(tensor: torch.Tensor) -> None:
     tensor.mul_(1.0)  # raises for inference tensors
 
 
-@pytest.mark.parametrize("apply_softmax", [True, False])
-def test_torch_classifier_returns_ordinary_tensors(probability_classifier_pt, colour_images, apply_softmax):
-    """No inference-mode tensors leak out of predict, whatever the output dtype path."""
-    model = make_torch_classifier(probability_classifier_pt, apply_softmax=apply_softmax)
-    _assert_ordinary_tensor(model.predict(colour_images[0])[0])
-
-
-def test_torch_detector_returns_ordinary_tensors(fixed_detector_pt, colour_images):
-    """No inference-mode tensors leak out of a detector's predict."""
-    _assert_ordinary_tensor(make_torch_detector(fixed_detector_pt).predict(colour_images[0])[0])
+def test_onnx_models_return_ordinary_tensors(onnx_models, colour_images):
+    """ONNX prediction tensors remain writable CPU tensors."""
+    for model in onnx_models:
+        _assert_ordinary_tensor(model.predict(colour_images[0])[0])
 
 
 # ---------------------------------------------------------------------------- YOLO

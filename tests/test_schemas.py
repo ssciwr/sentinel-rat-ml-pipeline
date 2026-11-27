@@ -123,13 +123,13 @@ def test_model_card_role_is_fixed_by_its_type(card_type, card):
 def test_session_request_configs_are_optional_mappings():
     """Either role's config may be omitted; a given one must be a mapping."""
     assert SessionRequest().detector is None
-    assert SessionRequest(classifier={"type": "TorchClassifier"}).classifier == {"type": "TorchClassifier"}
+    assert SessionRequest(classifier={"type": "OnnxClassifier"}).classifier == {"type": "OnnxClassifier"}
     with pytest.raises(ValidationError):
-        SessionRequest(detector=["type", "TorchDetector"])
+        SessionRequest(detector=["type", "OnnxDetector"])
 
 
 @pytest.mark.parametrize("key", ["detectr", "Detector", "classifiers"])
 def test_session_request_rejects_unknown_roles(key):
     """A misspelled role is an error, not silently ignored (which would rebuild it from env)."""
     with pytest.raises(ValidationError):
-        SessionRequest(**{key: {"type": "TorchDetector"}})
+        SessionRequest(**{key: {"type": "OnnxDetector"}})

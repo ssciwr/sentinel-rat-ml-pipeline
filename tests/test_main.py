@@ -4,11 +4,10 @@ import os
 import shutil
 from pathlib import Path
 
-import httpx2
 import pytest
 import yaml
 from fastapi.testclient import TestClient
-from huggingface_hub.errors import LocalEntryNotFoundError
+from huggingface_hub import constants as hub_constants
 
 from ml_pipeline.config import settings
 from ml_pipeline.main import app
@@ -19,6 +18,7 @@ from tests.service_support import (
     HUMAN_BOX,
     RED_TAXON,
     config_values,
+    renamed_deployment,
     write_two_colour_image,
 )
 
@@ -151,12 +151,12 @@ def test_get_session_builds_it_from_the_env_settings_once(client, service_config
     assert set(body) == {"created_at", "models"}
     detector_card, classifier_card = body["models"]
     assert detector_card["role"] == "detector"
-    assert detector_card["type"] == "TorchDetector"
+    assert detector_card["type"] == "OnnxDetector"
     assert detector_card["info"] == DETECTOR_INFO
     assert detector_card["source"] == str(detector_config)
     assert detector_card["labels"] == ["animal", "human"]
     assert classifier_card["role"] == "classifier"
-    assert classifier_card["type"] == "TorchClassifier"
+    assert classifier_card["type"] == "OnnxClassifier"
     assert classifier_card["info"] == CLASSIFIER_INFO
     assert classifier_card["source"] == str(classifier_config)
     assert classifier_card["num_classes"] == 3
@@ -177,10 +177,9 @@ def editable_configs(client, monkeypatch, service_configs, tmp_path) -> tuple[Pa
 
 
 def _rename_model(config: Path, name: str) -> None:
-    """Change the `info.name` of a config file."""
-    values = config_values(config)
-    values["info"]["name"] = name
-    config.write_text(yaml.safe_dump(values))
+    """Change the deployment file to point to a newly named model bundle."""
+    values = renamed_deployment(config, config.parent / name, name)
+    config.write_text(yaml.safe_dump(values), encoding="utf-8")
 
 
 def test_post_session_without_body_rebuilds_both_from_the_env_config_files(client, editable_configs) -> None:
@@ -199,17 +198,17 @@ def test_post_session_without_body_rebuilds_both_from_the_env_config_files(clien
     assert client.get("/api/v1/session").json() == response.json()
 
 
-def test_post_session_with_uploaded_config_switches_that_model(client, service_configs, editable_configs) -> None:
+def test_post_session_with_uploaded_config_switches_that_model(
+    client, service_configs, editable_configs, tmp_path
+) -> None:
     """An uploaded detector config replaces the detector; the omitted classifier is rebuilt from
     its env config file."""
     detector_config, _ = service_configs
     _, env_classifier_config = editable_configs
     client.get("/api/v1/session")
     _rename_model(env_classifier_config, "edited-classifier")
-    uploaded = config_values(detector_config) | {
-        "info": {"name": "relabelled-detector", "version": "2"},
-        "label_map": {"human": "person"},
-    }
+    uploaded = renamed_deployment(detector_config, tmp_path / "relabelled-detector", "relabelled-detector")
+    uploaded["label_map"] = {"human": "person"}
 
     response = client.post("/api/v1/session", json={"detector": uploaded})
 
@@ -236,34 +235,41 @@ def test_post_session_with_both_configs_needs_no_env(monkeypatch, service_config
     assert [card["source"] for card in response.json()["models"]] == ["request", "request"]
 
 
-def _hub_classifier_values(classifier_config: Path, **hub_args) -> tuple[dict, str]:
-    """The classifier config with HF Hub weights (`hub_args`) instead of its local model_path,
-    and that local path (what a stubbed hf_hub_download returns)."""
+def _hub_classifier_values(classifier_config: Path) -> dict:
+    """Select a pinned Hub copy of the local classifier bundle."""
     values = config_values(classifier_config)
-    local_weights = values.pop("model_path")
-    return values | {"hf_repo": "org/rodent-models", "hf_filename": "cls.pt"} | hub_args, local_weights
+    del values["bundle_path"]
+    return values | {"hf_repo": "org/rodent-models", "hf_revision": "a" * 40}
 
 
-def test_post_session_with_hub_config_downloads_the_weights(client, service_configs, monkeypatch) -> None:
-    """An uploaded config with HF Hub arguments loads its weights through hf_hub_download, and
-    the card names the Hub file."""
+@pytest.fixture
+def offline_hub(monkeypatch, tmp_path) -> Path:
+    """Run the actual Hub client against an isolated, empty offline cache."""
+    cache = tmp_path / "hub"
+    monkeypatch.setattr(hub_constants, "HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)
+    return cache
+
+
+def _install_pinned_bundle(cache: Path, classifier_config: Path) -> None:
+    """Populate the isolated cache with the classifier bundle at the selected commit."""
+    revision = _hub_classifier_values(classifier_config)["hf_revision"]
+    snapshot = cache / "models--org--rodent-models" / "snapshots" / revision
+    shutil.copytree(config_values(classifier_config)["bundle_path"], snapshot)
+
+
+def test_post_session_with_hub_config_loads_the_pinned_bundle(client, service_configs, offline_hub) -> None:
+    """The deployed model card names the graph in its pinned Hub bundle."""
     _, classifier_config = service_configs
-    uploaded, local_weights = _hub_classifier_values(classifier_config, hf_revision="v1")
-    calls = []
-
-    def fake_hf_hub_download(repo_id, filename, revision=None, **kwargs):
-        calls.append((repo_id, filename, revision))
-        return local_weights
-
-    monkeypatch.setattr("ml_pipeline.models.model.hf_hub_download", fake_hf_hub_download)
+    uploaded = _hub_classifier_values(classifier_config)
+    _install_pinned_bundle(offline_hub, classifier_config)
 
     response = client.post("/api/v1/session", json={"classifier": uploaded})
 
     assert response.status_code == 200
-    assert calls == [("org/rodent-models", "cls.pt", "v1")]
     classifier_card = response.json()["models"][1]
     assert classifier_card["source"] == "request"
-    assert classifier_card["weights"] == "hf:org/rodent-models/cls.pt@v1"
+    assert classifier_card["weights"] == f"hf:org/rodent-models/model.onnx@{uploaded['hf_revision']}"
 
 
 def _without(values: dict, key: str) -> dict:
@@ -275,17 +281,17 @@ def _without(values: dict, key: str) -> dict:
     ("role", "make_config"),
     [
         ("detector", lambda det, cls: det | {"type": "ResNet"}),
-        ("detector", lambda det, cls: _without(det, "preprocessing")),
+        ("detector", lambda det, cls: _without(det, "bundle_path")),
         ("detector", lambda det, cls: det | {"batch_size": 4}),
         ("detector", lambda det, cls: det | {"conf_limit": 2.0}),
-        ("detector", lambda det, cls: det | {"model_path": "/nonexistent/detector.pt"}),
+        ("detector", lambda det, cls: det | {"bundle_path": "/nonexistent/detector"}),
         ("detector", lambda det, cls: cls),
         ("classifier", lambda det, cls: det),
         (
             "detector",
             lambda det, cls: {
                 "type": "SpeciesnetDetector",
-                "info": det["info"],
+                "info": DETECTOR_INFO,
                 "preprocessing": {},
                 "conf_limit": 0.1,
                 "hf_repo": "org/speciesnet",
@@ -342,21 +348,11 @@ def test_post_session_with_unset_env_for_an_omitted_role_is_rejected(client, ser
     assert client.get("/api/v1/session").json() == old
 
 
-@pytest.mark.parametrize(
-    "error",
-    [LocalEntryNotFoundError("cannot reach the Hub and the file is not cached"), httpx2.ReadError("connection lost")],
-    ids=["not_cached", "network"],
-)
-def test_post_session_with_failing_hub_download_is_rejected(client, service_configs, monkeypatch, error) -> None:
-    """Weights that cannot be downloaded give 502; the running session stays."""
+def test_post_session_with_failing_hub_download_is_rejected(client, service_configs, offline_hub) -> None:
+    """A bundle that cannot be downloaded gives 502; the running session stays."""
     _, classifier_config = service_configs
     old = client.get("/api/v1/session").json()
-
-    def offline_hf_hub_download(repo_id, filename, revision=None, **kwargs):
-        raise error
-
-    monkeypatch.setattr("ml_pipeline.models.model.hf_hub_download", offline_hf_hub_download)
-    uploaded, _ = _hub_classifier_values(classifier_config)
+    uploaded = _hub_classifier_values(classifier_config)
 
     response = client.post("/api/v1/session", json={"classifier": uploaded})
 
@@ -392,30 +388,20 @@ def test_analyze_without_env_setting_is_unavailable(client, monkeypatch, tmp_pat
 
 
 def test_lazy_session_with_failing_hub_download_is_unavailable_until_it_works(
-    client, service_configs, monkeypatch, tmp_path
+    client, service_configs, monkeypatch, tmp_path, offline_hub
 ) -> None:
     """An env config whose Hub download fails makes the lazy build answer 503; once the
     download works, the next request builds the session."""
     _, classifier_config = service_configs
-    values, local_weights = _hub_classifier_values(classifier_config)
+    values = _hub_classifier_values(classifier_config)
     hub_config = tmp_path / "hub_classifier.yaml"
     hub_config.write_text(yaml.safe_dump(values))
     monkeypatch.setattr(settings, "CLASSIFIER_CONFIG", hub_config)
-    hub_reachable = False
-
-    def flaky_hf_hub_download(repo_id, filename, revision=None, **kwargs):
-        if hub_reachable:
-            return local_weights
-        else:
-            raise httpx2.ConnectError("no route to host")
-
-    monkeypatch.setattr("ml_pipeline.models.model.hf_hub_download", flaky_hf_hub_download)
-
     response = client.get("/api/v1/session")
     assert response.status_code == 503
     assert "org/rodent-models" in response.json()["detail"]
 
-    hub_reachable = True
+    _install_pinned_bundle(offline_hub, classifier_config)
     assert client.get("/api/v1/session").status_code == 200
 
 
@@ -424,7 +410,7 @@ def test_config_file_that_is_not_utf8_is_unavailable_or_rejected(client, service
     build answers 503, and POST without a body (re-reading env) answers 422."""
     detector_config, _ = service_configs
     latin1_config = tmp_path / "detector_latin1.yaml"
-    latin1_config.write_bytes(detector_config.read_text().replace("fixed", "füxed").encode("latin-1"))
+    latin1_config.write_bytes(detector_config.read_text().replace("OnnxDetector", "ÓnnxDetector").encode("latin-1"))
     monkeypatch.setattr(settings, "DETECTOR_CONFIG", latin1_config)
 
     lazy = client.get("/api/v1/session")

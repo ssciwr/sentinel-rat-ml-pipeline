@@ -168,8 +168,8 @@ def build_session(
     except (OSError, ValueError, TypeError, ImportError, RuntimeError) as error:
         # anticipated: every way a config can be invalid or point at unusable weights, including
         # download failures inside the SpeciesNet SDK (OSErrors), hf_repo for SpeciesNet
-        # (NotImplementedError, a RuntimeError) and a pickled module whose package is missing
-        # (ImportError); WeightsDownloadError is none of these and passes through for its own handling
+        # (NotImplementedError, a RuntimeError). WeightsDownloadError is none of these and
+        # passes through for its own handling.
         raise SessionConfigError(f"{type(error).__name__}: {error}") from error
 
 

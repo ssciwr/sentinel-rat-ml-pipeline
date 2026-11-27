@@ -1,10 +1,11 @@
 """Tests for the session (`ml_pipeline.services.session`), run with the tiny service models."""
 
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
-from ml_pipeline.models.model import TorchClassifier, TorchDetector
+from ml_pipeline.models.model import OnnxClassifier, OnnxDetector
 from ml_pipeline.schemas.analysis import ModelInfo
 from ml_pipeline.schemas.session import ClassifierCard, DetectorCard, SessionInfo
 from ml_pipeline.services.session import ModelConfig, Session
@@ -38,8 +39,8 @@ def test_session_holds_models_and_configs(service_session, service_configs):
     """A built session holds both models, the configs they were built from and its UTC
     creation time."""
     detector_config, classifier_config = service_configs
-    assert type(service_session.detector) is TorchDetector
-    assert type(service_session.classifier) is TorchClassifier
+    assert type(service_session.detector) is OnnxDetector
+    assert type(service_session.classifier) is OnnxClassifier
     assert service_session.detector_config.source == str(detector_config)
     assert service_session.classifier_config.source == str(classifier_config)
     assert isinstance(service_session.created_at, datetime)
@@ -63,9 +64,10 @@ def test_wrong_kind_is_rejected_before_any_model_is_loaded(service_configs, tmp_
     """A config of the wrong kind fails on its `type`, before the other config's (here missing)
     weights would be loaded."""
     detector_config, _ = service_configs
-    classifier_values = config_values(detector_config) | {"model_path": str(tmp_path / "missing.pt")}
+    classifier_values = config_values(detector_config)
+    detector_values = classifier_values | {"bundle_path": str(tmp_path / "missing")}
     with pytest.raises(TypeError):
-        Session.build(ModelConfig.from_file(detector_config), ModelConfig.from_request(classifier_values))
+        Session.build(ModelConfig.from_request(detector_values), ModelConfig.from_request(classifier_values))
 
 
 def test_session_info_has_one_card_per_model(service_session, service_configs):
@@ -79,20 +81,20 @@ def test_session_info_has_one_card_per_model(service_session, service_configs):
     detector_card, classifier_card = info.models
     assert detector_card == DetectorCard(
         role="detector",
-        type="TorchDetector",
+        type="OnnxDetector",
         info=ModelInfo(**DETECTOR_INFO),
         source=str(detector_config),
         conf_limit=0.5,
-        weights=config_values(detector_config)["model_path"],
+        weights=str(Path(config_values(detector_config)["bundle_path"]) / "model.onnx"),
         labels=DETECTOR_LABELS,
     )
     assert classifier_card == ClassifierCard(
         role="classifier",
-        type="TorchClassifier",
+        type="OnnxClassifier",
         info=ModelInfo(**CLASSIFIER_INFO),
         source=str(classifier_config),
         conf_limit=0.05,
-        weights=config_values(classifier_config)["model_path"],
+        weights=str(Path(config_values(classifier_config)["bundle_path"]) / "model.onnx"),
         num_classes=len(COLOUR_TAXA),
     )
 
