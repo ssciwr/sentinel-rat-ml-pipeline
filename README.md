@@ -336,7 +336,7 @@ Keys shared by all types, with their meaning:
 | `info` | SpeciesNet, YOLO (ONNX takes it from the bundle) | `name` (required), `version` and `description`, no other keys; reported as `detection_model` / `classification_model` in analysis results. |
 | `conf_limit` | all | A number (not a string or boolean): the minimum confidence in [0, 1] of returned boxes or classifications. `SpeciesnetDetector` requires [0.01, 1]. |
 | `label_map` | detectors, optional | Renames model labels, e.g. `{rodent: animal}`; non-empty strings to non-empty strings. Its keys must be labels the model emits. Applied before the service picks `animal` detections for classification. |
-| `preprocessing` | SpeciesNet, YOLO (ONNX takes it from the bundle) | Required, may be empty. A mapping of torchvision v2 transform names to keyword arguments, in application order, e.g. `{resize: {size: [448, 448]}}`. Names ignore case and underscores; unknown names are rejected when the config is parsed, bad arguments when the model is built. Must be empty for SpeciesNet, which preprocesses images itself. |
+| `preprocessing` | SpeciesNet, YOLO (ONNX takes it from the bundle) | Required, may be empty. A mapping of torchvision v2 transform names to keyword arguments, in application order, e.g. `{resize: {size: [448, 448]}}`. Names ignore case and underscores, and `dtype` and `interpolation` strings stand for the torch dtype and interpolation mode (as in [ONNX bundles](#onnx-deployment)); unknown names are rejected when the config is parsed, bad arguments when the model is built. Must be empty for SpeciesNet, which preprocesses images itself. |
 | `classes` | classifiers (not SpeciesNet) | One taxonomy entry per model output, in output order. YOLO only; ONNX takes it from the bundle and SpeciesNet from the model's label file. |
 
 ### ONNX deployment
@@ -382,7 +382,7 @@ conf_limit: 0.25
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `schema_version` | integer, must be `1` | Version of this contract. |
+| `schema_version` | integer, must be `1` | Version of this contract. `1` is currently the only version; any future change of the format becomes version 2, and so on. |
 | `role` | `classifier` or `detector` | Must match the deployment's `type`. |
 | `info` | mapping | `name` and `version` (both non-empty strings; quote numeric versions such as `"0.2"`) and an optional `description`. Reported in analysis results and the model card. |
 | `model_file` | string | Path of the graph relative to the bundle root: a POSIX path to a `.onnx` file, not absolute, without `..`. |
@@ -390,7 +390,7 @@ conf_limit: 0.25
 | `input` | mapping `name`, `dtype`, `shape` | The graph's single input. `dtype` is `float32`; `shape` is `[1 or null, 3, H, W]`. Use `null` for a dynamic dimension. |
 | `output` | mapping `name`, `dtype`, `shape`, `score_semantics` | The graph's single output. `dtype` is `float32`, `score_semantics` is `probabilities`. The shape depends on the role (below). |
 | `classes` | non-empty list | Classifier: taxonomy entries in output order. Detector: label strings, indexed by the class column of the output. |
-| `preprocessing` | non-empty list | Ordered torchvision v2 transforms. Each entry has a `name` and optional positional `args` and named `kwargs`. |
+| `preprocessing` | non-empty list | Ordered torchvision v2 transforms. Each entry has a `name` (matched ignoring case and underscores, so `to_dtype` is `ToDtype`) and optional positional `args` and named `kwargs`. |
 
 Session building checks the graph against the manifest: the opsets, the single input and output tensor (name, dtype and shape) and that the preprocessing can be built. The service also checks the dtype and shape of the tensors during inference for each image.
 
@@ -460,7 +460,7 @@ preprocessing:
     kwargs: {antialias: true}
 ```
 
-**Preprocessing.** The list holds public torchvision v2 transform names with arguments that YAML can express. Torch dtypes (`dtype: float32`) and interpolation modes (`interpolation: bilinear`) are written as strings. The example converts an RGB image to a scaled float32 tensor and resizes it. Match the deterministic preprocessing used during training, including the operation order and interpolation. The service runs the graph on one image at a time; the tensor gets a leading dimension of size 1 because ONNX models expect one.
+**Preprocessing.** The list holds public torchvision v2 transform names with arguments that YAML can express. Names ignore case and underscores; private names and the `Transform` base class are rejected. Torch dtypes (`dtype: float32`) and interpolation modes (`interpolation: bilinear`) are written as strings, whether passed in `args` or `kwargs`. The YOLO `preprocessing` key resolves names and strings the same way. The example converts an RGB image to a scaled float32 tensor and resizes it. Match the deterministic preprocessing used during training, including the operation order and interpolation. The service runs the graph on one image at a time; the tensor gets a leading dimension of size 1 because ONNX models expect one.
 
 **Calibration.** If a model is calibrated (e.g. temperature scaling), the calibration must be part of the exported graph: classifier probabilities are used exactly as the graph outputs them. The manifest has no calibration key; describe the method in the bundle's model card (`README.md`).
 
@@ -660,13 +660,13 @@ uv run pytest --cov=ml_pipeline --cov-report=term-missing
 uv run pytest --cov=ml_pipeline --cov-report=term-missing --cov-branch
 ```
 
-The YOLO tests download two small pretrained models into the pytest cache on first use. To include real SpeciesNet inference tests, run `RUN_SPECIESNET_INTEGRATION=1 uv run pytest`. The ONNX and service tests use tiny models generated locally (`tests/tiny_models.py`), so they need no downloads.
+The YOLO tests download two small pretrained models into the pytest cache on first use. To include real SpeciesNet inference tests, run `RUN_SPECIESNET_INTEGRATION=1 uv run pytest`. The ONNX and service tests use tiny models generated locally (by the `onnx_bundles` fixture in `tests/conftest.py`), so they need no downloads.
 
 See [AGENTS.md](AGENTS.md) for the coding guidelines and the test-driven implementation and review workflow. [plan_model_handling.md](plan_model_handling.md) records the design decisions behind the model handling.
 
 ### Modules
 
-The code lives in `src/ml_pipeline/`. Dependencies point downwards: the API calls the `analysis` and `session` features, these call models, and everything shares the core types and errors.
+The code lives in `src/ml_pipeline/`. Dependencies point downwards: the API calls the `analysis` and `session` features and hands the session the lookup of the model registry, the registry names the backends, and features and backends depend only on `core` (and their own package).
 
 | Module | Purpose |
 | --- | --- |
@@ -677,16 +677,23 @@ The code lives in `src/ml_pipeline/`. Dependencies point downwards: the API call
 | `analysis/pipeline.py` | `analyze_images(paths, detector, classifier, watch_folder)`: per image load, detect, crop every `animal` detection, classify the crop. Logs and skips images that cannot be loaded. |
 | `analysis/images.py` | Loads an image from the watch folder (rejecting paths that leave it) as RGB with EXIF orientation applied, accepting truncated files, and cuts the crop of a relative bounding box. |
 | `analysis/schemas.py` | Response schemas of `/analyze` (`AnalyzeResponse`, `ImageResult`). |
-| `session/session.py` | `Session` (the running detector and classifier, their configs and creation time), `ConfigSource` (a config mapping and its source) and `build_session(detector, classifier)`. Both configs are parsed and their roles checked before a model is loaded. A session needs a detector that can output `animal`. |
+| `session/session.py` | `Session` (the running detector and classifier, their configs and creation time), `ConfigSource` (a config mapping and its source) and `build_session(detector, classifier, lookup)`, where `lookup` names the model type of a config mapping. The roles of both types are checked before a backend is imported and both configs are parsed before a model is loaded. A session needs a detector that can output `animal`. |
 | `session/schemas.py` | Response schemas of the session endpoints (`SessionInfo`, `DetectorCard`, `ClassifierCard`). |
-| `models/model.py` | The model backends: the YOLO, SpeciesNet and ONNX detectors and classifiers, each with a config class (its `Config`) and a `from_config` classmethod that loads the artifacts of a parsed config and calls its constructor. Also config handling (`read_config`, `parse_config`, `build_model`, `model_class_of`, `load_model`), preprocessing (`build_transform`) and weight resolution (`resolve_weights`). |
-| `models/onnx_bundle.py` | Reads and validates a versioned ONNX bundle (`config.yaml` manifest, graph, model card) from a local directory or a pinned Hugging Face Hub commit. |
-| `models/onnx_runtime.py` | `OnnxRunner`: checks the graph against its manifest, builds the preprocessing pipeline and runs one CPU ONNX Runtime session. Imported only when an ONNX model is selected, because ONNX Runtime initializes native code on import. |
-| `core/types.py` | Domain types shared by models, analysis and session: `Detection`, `Classification`, `Taxon`, `Taxonomy` (a classifier's non-empty, gap-free list of taxa), `BoundingBox`, `ModelInfo`, `ModelMeta` (info, confidence limit, weights and card of a running model), and `CLASSIFIED_LABEL` (`animal`). |
-| `core/config.py` | The bases of the model configs, validated once when parsed: `ModelConfig` (`type`, `conf_limit`), `DetectorConfig` (+ `label_map`), `ClassifierConfig` and `InfoConfig` (the `info` node). Unknown keys are errors. |
+| `registry.py` | `ModelRegistry`: the static table from the config key `type` to a `ModelType`; `lookup` imports no backend. |
+| `backends/yolo.py` | The Ultralytics YOLO detector and classifier and their config classes. |
+| `backends/speciesnet.py` | The SpeciesNet detector and classifier, their config classes and the parsing of SpeciesNet's label lines. |
+| `backends/onnx/models.py` | The ONNX detector and classifier and their config classes. Importing it loads ONNX Runtime, which initializes native code, so the registry imports it only when an ONNX model is selected. |
+| `backends/onnx/manifest.py` | The records of the serving manifest (`config.yaml`) of an ONNX bundle. |
+| `backends/onnx/bundle.py` | Reads and validates a versioned ONNX bundle (manifest, graph, model card) from a local directory or a pinned Hugging Face Hub commit. |
+| `backends/onnx/runtime.py` | `OnnxRunner`: checks the graph against its manifest, builds the preprocessing pipeline and runs one CPU ONNX Runtime session. |
+| `core/types.py` | Domain types shared by models, analysis and session: `Detection`, `Classification`, `Taxon`, `Taxonomy` (a classifier's non-empty, gap-free list of taxa), `BoundingBox`, `ModelInfo`, `ModelMeta` (info, confidence limit, weights and card of a running model), `CLASSIFIED_LABEL` (`animal`) and `DEVICE` (`cpu`). |
+| `core/config.py` | `read_config` (reads a YAML config file) and the bases of the model configs, validated once when parsed: `ModelConfig` (`type`, `conf_limit`), `DetectorConfig` (+ `label_map`), `ClassifierConfig` and `InfoConfig` (the `info` node). Unknown keys are errors. |
 | `core/detector.py` | `Detector`: the detector abstraction. Its `predict` checks the image, calls the backend's `_raw_boxes` and applies the confidence limit, the stable descending sort and the label map. |
 | `core/classifier.py` | `Classifier`: the classifier abstraction. Its `predict` checks the image, calls the backend's `_probabilities` and returns the classes at or above the confidence limit or, if none, the rolled-up taxa. |
 | `core/image_check.py` | `require_rgb_image`: the input check shared by both `predict` methods. |
+| `core/model_type.py` | `ModelType`: module, class name and role of a model type; `load` imports the module and returns the class. |
+| `core/transforms.py` | torchvision v2 pipelines from config values, shared by YOLO and ONNX: `resolve_transform` (name matching) and `build_pipeline` (argument decoding and construction). |
+| `core/weights.py` | The YOLO and SpeciesNet weights: their config keys (`WeightsFileConfig`), `resolve_weights` (local path or Hub download) and `make_meta`. |
 | `core/errors.py` | `WeightsDownloadError`, shared by the model loaders and the API. |
 | `core/hub.py` | `download`: fetches one file from the Hugging Face Hub and turns download failures into `WeightsDownloadError`. |
 | `core/rollup.py` | `TaxonomyRollup`: sums class probabilities per higher taxon of a `Taxonomy` when no single class reaches the classifier's `conf_limit`. |
@@ -714,10 +721,16 @@ flowchart TD
         session["session.py"]
         session_schemas["schemas.py"]
     end
-    subgraph models["models/"]
-        model["model.py"]
-        onnx_bundle["onnx_bundle.py"]
-        onnx_runtime["onnx_runtime.py"]
+    registry["registry.py"]
+    subgraph backends["backends/"]
+        yolo["yolo.py"]
+        speciesnet["speciesnet.py"]
+        subgraph onnx["onnx/"]
+            onnx_models["models.py"]
+            onnx_bundle["bundle.py"]
+            onnx_manifest["manifest.py"]
+            onnx_runtime["runtime.py"]
+        end
     end
     subgraph core["core/"]
         types["types.py"]
@@ -728,6 +741,9 @@ flowchart TD
         errors["errors.py"]
         hub["hub.py"]
         rollup["rollup.py"]
+        model_type["model_type.py"]
+        transforms["transforms.py"]
+        weights["weights.py"]
     end
 
     main --> routes
@@ -744,7 +760,8 @@ flowchart TD
     pipeline --> detector
     pipeline --> classifier
     images --> types
-    session --> model
+    routes --> registry
+    session --> model_type
     session --> model_config
     session --> detector
     session --> classifier
@@ -752,32 +769,55 @@ flowchart TD
     session --> types
     analysis_schemas --> types
     session_schemas --> types
-    model --> hub
-    model --> model_config
     model_config --> types
-    model --> detector
-    model --> classifier
     detector --> types
     detector --> image_check
     classifier --> rollup
     classifier --> types
     classifier --> image_check
     rollup --> types
-    model --> types
     hub --> errors
-    model -. "loaded lazily for ONNX models" .-> onnx_bundle
-    model -. "loaded lazily for ONNX models" .-> onnx_runtime
-    onnx_runtime --> onnx_bundle
+    model_type --> detector
+    model_type --> classifier
+    weights --> hub
+    weights --> model_config
+    weights --> types
+    registry --> model_type
+    registry --> detector
+    registry --> classifier
+    registry -. "loaded lazily" .-> yolo
+    registry -. "loaded lazily" .-> speciesnet
+    registry -. "loaded lazily" .-> onnx_models
+    yolo --> detector
+    yolo --> classifier
+    yolo --> model_config
+    yolo --> types
+    yolo --> transforms
+    yolo --> weights
+    speciesnet --> detector
+    speciesnet --> classifier
+    speciesnet --> model_config
+    speciesnet --> types
+    speciesnet --> weights
+    onnx_models --> detector
+    onnx_models --> classifier
+    onnx_models --> model_config
+    onnx_models --> types
+    onnx_models --> onnx_bundle
+    onnx_models --> onnx_runtime
+    onnx_bundle --> onnx_manifest
     onnx_bundle --> hub
-    onnx_bundle --> types
-    onnx_bundle --> model_config
+    onnx_runtime --> onnx_manifest
+    onnx_runtime --> transforms
+    onnx_manifest --> model_config
+    onnx_manifest --> types
 ```
 
 ### Class diagrams
 
 #### Model hierarchy
 
-`Detector` and `Classifier` are the abstractions the session and the analysis depend on. Their `predict` checks the image, calls one abstract hook (`_raw_boxes` / `_probabilities`) and applies the shared postprocessing (confidence filter, stable sort, label map or taxonomy with its rollup). They know nothing about weights, loading or preprocessing: a backend's keyword-only constructor takes ready objects (a loaded model, a transform, an SDK component) and does the checks between them, and its `from_config` classmethod takes the parsed config, loads the artifacts and calls the constructor. A model type is chosen by the `type` key of its config (`model_class_of`): `parse_config` validates the mapping with that class' `Config` (see [Model configs](#model-configs)) and `build_model` calls `from_config`. The shared loading code is in private module functions of `models/model.py`.
+`Detector` and `Classifier` are the abstractions the session and the analysis depend on. Their `predict` checks the image, calls one abstract hook (`_raw_boxes` / `_probabilities`) and applies the shared postprocessing (confidence filter, stable sort, label map or taxonomy with its rollup). They know nothing about weights, loading or preprocessing: a backend's keyword-only constructor takes ready objects (a loaded model, a transform, an SDK component) and does the checks between them, and its `from_config` classmethod takes the parsed config, loads the artifacts and calls the constructor. A model type is chosen by the `type` key of its config: `ModelRegistry.lookup` names its module, class and role, `load` imports the class, its `Config` validates the mapping (see [Model configs](#model-configs)) and `from_config` builds the model. Code shared by the two roles of a backend is in private module functions of the backend; code shared between backends is in `core`.
 
 ```mermaid
 classDiagram
@@ -853,7 +893,7 @@ classDiagram
 
 #### Model configs
 
-Every backend class has one config class, in `models/model.py`, on top of the bases in `core/config.py`. Private bases hold the keys and rules that the two roles of a backend share (and, for YOLO and SpeciesNet, `info` and the weights keys).
+Every backend class has one config class, in its backend's module, on top of the bases in `core/config.py` and, for YOLO and SpeciesNet, `core/weights.py`. Private bases hold the keys and rules that the two roles of a backend share (and, for YOLO and SpeciesNet, `info` and the weights keys).
 
 ```mermaid
 classDiagram
@@ -872,7 +912,7 @@ classDiagram
         +str version
         +str description
     }
-    class WeightsFileConfig["_WeightsFileConfig"] {
+    class WeightsFileConfig {
         +InfoConfig info
         +model_path
         +hf_repo / hf_filename / hf_revision
@@ -914,7 +954,7 @@ classDiagram
 
 #### ONNX bundle
 
-The ONNX adapters share one loading path (two private functions of `models/model.py`): the bundle is resolved and validated first, then the runner is built from its manifest.
+The ONNX adapters share one loading path (`backends/onnx/models.py`): the bundle is resolved and validated first, then the runner is built from its manifest.
 
 ```mermaid
 classDiagram
@@ -937,7 +977,7 @@ classDiagram
         +file(filename) Path
         +describe(filename) str
     }
-    class Manifest["_Manifest"] {
+    class Manifest {
         +int schema_version
         +str role
         +ModelInfo info
@@ -986,7 +1026,7 @@ classDiagram
         +ConfigSource detector_config
         +ConfigSource classifier_config
         +datetime created_at
-        +build(detector_config, classifier_config)$ Session
+        +build(detector_config, classifier_config, lookup)$ Session
         +info() SessionInfo
     }
 
@@ -1074,7 +1114,7 @@ flowchart TB
         settings["Settings<br/>(app.state.settings)"]
         buildSession["routes helper<br/>uploaded config, else the file<br/>named by the role's env setting"]
         modelConfig["ConfigSource<br/>values + source"]
-        sessionBuild["build_session / Session.build<br/>parse both configs, check their roles,<br/>build the detector, check it outputs animal,<br/>build the classifier"]
+        sessionBuild["build_session / Session.build<br/>look up both types, check their roles,<br/>parse both configs,<br/>build the detector, check it outputs animal,<br/>build the classifier"]
         models["Detector + classifier<br/>(YOLO, SpeciesNet or ONNX)"]
         state[("app.state.session")]
     end
@@ -1136,6 +1176,6 @@ The session is built on the first request that needs it (`get_session` in `api/r
 
 ### Adding a model type
 
-1. Subclass `Detector` or `Classifier` in `models/model.py` and implement `_raw_boxes` or `_probabilities`; the base class applies the image check, confidence filtering, sorting and labelling. Give the class a keyword-only constructor that takes ready objects and checks them against each other, a config class (a subclass of `DetectorConfig` or `ClassifierConfig` with `type: Literal["<class name>"]`) as its `Config` attribute, which validates every key so that configuration errors surface before any download, and a `from_config` classmethod that only loads what the parsed config names.
-2. Register the class name in `model_class_of`, which is the single place that maps the config key `type` to a class.
+1. Subclass `Detector` or `Classifier` in a new backend module under `backends/` and implement `_raw_boxes` or `_probabilities`; the base class applies the image check, confidence filtering, sorting and labelling. Give the class a keyword-only constructor that takes ready objects and checks them against each other, a config class (a subclass of `DetectorConfig` or `ClassifierConfig` with `type: Literal["<class name>"]`) as its `Config` attribute, which validates every key so that configuration errors surface before any download, and a `from_config` classmethod that only loads what the parsed config names. A backend imports only `core` and its own modules.
+2. Add a row to the table of `ModelRegistry` (`registry.py`), which is the single place that maps the config key `type` to a class.
 3. Add tests first, following the workflow in [AGENTS.md](AGENTS.md#workflow), and describe the new config keys in this README.

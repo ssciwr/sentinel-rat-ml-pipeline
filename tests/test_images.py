@@ -10,7 +10,6 @@ from PIL import Image, ImageFile
 
 from ml_pipeline.analysis.images import crop, load_image
 from ml_pipeline.core.types import BoundingBox
-from tests.service_support import write_non_image, write_truncated_jpeg
 
 PROPERTY_SETTINGS = settings(deadline=None, max_examples=100)
 
@@ -83,9 +82,9 @@ def test_load_image_missing_file_raises(watch_folder):
         load_image(watch_folder, "missing.jpg")
 
 
-def test_load_image_non_image_file_raises(watch_folder):
+def test_load_image_non_image_file_raises(watch_folder, image_files):
     """A file that is not an image is an OSError, for the service to report."""
-    write_non_image(watch_folder / "notes.jpg")
+    image_files.write_non_image(watch_folder / "notes.jpg")
     with pytest.raises(OSError):
         load_image(watch_folder, "notes.jpg")
 
@@ -99,11 +98,11 @@ def test_load_image_decompression_bomb_raises(watch_folder, monkeypatch):
         load_image(watch_folder, "bomb.png")
 
 
-def test_load_image_accepts_truncated_jpeg(watch_folder, monkeypatch):
+def test_load_image_accepts_truncated_jpeg(watch_folder, monkeypatch, image_files):
     """Truncated images load at their full size, even if Pillow's process-wide flag is off
     (`load_image` enables it itself), so a partly written camera-trap image is still analysed."""
     monkeypatch.setattr(ImageFile, "LOAD_TRUNCATED_IMAGES", False)
-    write_truncated_jpeg(watch_folder / "truncated.jpg")
+    image_files.write_truncated_jpeg(watch_folder / "truncated.jpg")
     image = load_image(watch_folder, "truncated.jpg")
     assert image.size == (64, 48)
     assert image.mode == "RGB"

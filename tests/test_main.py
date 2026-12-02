@@ -11,19 +11,11 @@ from huggingface_hub import constants as hub_constants
 
 import ml_pipeline.main
 from ml_pipeline.config import Settings
+from ml_pipeline.core.config import read_config
 from ml_pipeline.main import create_app, main
-from tests import tiny_models
-from tests.service_support import (
-    ANIMAL_BOX,
-    CLASSIFIER_INFO,
-    COLOUR_TAXA,
-    DETECTOR_INFO,
-    HUMAN_BOX,
-    RED_TAXON,
-    config_values,
-    renamed_deployment,
-    write_two_colour_image,
-)
+from ml_pipeline.registry import ModelRegistry
+from ml_pipeline.session.session import ConfigSource, build_session
+from tests.support.tiny_service import TinyService
 
 CONFIGS_DIR = Path(__file__).parents[1] / "configs"
 
@@ -65,12 +57,12 @@ def test_health_endpoint(client) -> None:
 # ------------------------------------------------------------------------------- analyze
 
 
-def test_analyze_endpoint(client, served_images) -> None:
+def test_analyze_endpoint(client, served_images, tiny_service, image_files) -> None:
     """The response has the README shape: one result per path in order, both models,
     labelled detections, classifications only for animals, and no `error` key."""
     names = ["a.png", "b.png"]
     for name in names:
-        write_two_colour_image(served_images / name)
+        image_files.write_two_colour_image(served_images / name)
 
     response = client.post("/api/v1/analyze", json={"image_paths": names})
 
@@ -84,15 +76,17 @@ def test_analyze_endpoint(client, served_images) -> None:
         "classification_model",
         "detections",
     }
-    assert result["detection_model"] == DETECTOR_INFO
-    assert result["classification_model"] == CLASSIFIER_INFO
+    assert result["detection_model"] == tiny_service.DETECTOR_INFO
+    assert result["classification_model"] == tiny_service.CLASSIFIER_INFO
     animal, human = result["detections"]
     assert set(animal) == {"detected_class", "confidence", "bbox", "classifications"}
     assert animal["detected_class"] == "animal"
     assert animal["confidence"] == pytest.approx(0.9)
-    assert animal["bbox"] == ANIMAL_BOX
+    assert animal["bbox"] == tiny_service.ANIMAL_BOX
     (classification,) = animal["classifications"]
-    assert {key: classification[key] for key in RED_TAXON} == RED_TAXON
+    assert {
+        key: classification[key] for key in tiny_service.RED_TAXON
+    } == tiny_service.RED_TAXON
     assert set(classification) == {
         "kingdom",
         "phylum",
@@ -105,7 +99,7 @@ def test_analyze_endpoint(client, served_images) -> None:
         "confidence",
     }
     assert human["detected_class"] == "human"
-    assert human["bbox"] == HUMAN_BOX
+    assert human["bbox"] == tiny_service.HUMAN_BOX
     assert human["classifications"] == []
 
 
@@ -113,12 +107,12 @@ def test_analyze_endpoint(client, served_images) -> None:
     "image_path", ["image.png", "./images/image.png", "hd-zoo-01/a.png"]
 )
 def test_analyze_endpoint_reads_relative_paths_from_the_watch_folder(
-    client, served_images, image_path
+    client, served_images, image_path, image_files
 ) -> None:
     """Relative paths are accepted and echoed exactly as sent."""
     target = served_images / image_path
     target.parent.mkdir(parents=True, exist_ok=True)
-    write_two_colour_image(target)
+    image_files.write_two_colour_image(target)
 
     response = client.post("/api/v1/analyze", json={"image_paths": [image_path]})
 
@@ -128,9 +122,11 @@ def test_analyze_endpoint_reads_relative_paths_from_the_watch_folder(
     assert len(result["detections"]) == 2
 
 
-def test_analyze_endpoint_leaves_out_unreadable_images(client, served_images) -> None:
+def test_analyze_endpoint_leaves_out_unreadable_images(
+    client, served_images, image_files
+) -> None:
     """A missing image is left out of the results; the request still succeeds."""
-    write_two_colour_image(served_images / "good.png")
+    image_files.write_two_colour_image(served_images / "good.png")
 
     response = client.post(
         "/api/v1/analyze", json={"image_paths": ["missing.jpg", "good.png"]}
@@ -146,12 +142,12 @@ def test_analyze_endpoint_leaves_out_unreadable_images(client, served_images) ->
     "bad_path", ["/abs/a.png", "", "../outside.png", "good\u0000.png"]
 )
 def test_analyze_endpoint_skips_paths_it_may_not_read(
-    client, served_images, tmp_path, bad_path
+    client, served_images, tmp_path, bad_path, image_files
 ) -> None:
     """An absolute (even existing), escaping, empty or NUL-containing path is not a 422: it is
     left out and the rest of the batch is analysed."""
-    write_two_colour_image(served_images / "good.png")
-    absolute = str(write_two_colour_image(tmp_path / "elsewhere.png"))
+    image_files.write_two_colour_image(served_images / "good.png")
+    absolute = str(image_files.write_two_colour_image(tmp_path / "elsewhere.png"))
 
     response = client.post(
         "/api/v1/analyze", json={"image_paths": [bad_path, absolute, "good.png"]}
@@ -184,13 +180,13 @@ def test_analyze_endpoint_rejects_single_path(client) -> None:
 
 
 def test_analyze_uses_the_current_session(
-    client, service_configs, served_images
+    client, service_configs, served_images, image_files
 ) -> None:
     """After a new session with a relabelling detector, /analyze runs the new models: the
     `human` box is now `person`, and the `animal` box is still classified."""
     detector_config, _ = service_configs
-    image = write_two_colour_image(served_images / "image.png").name
-    uploaded = config_values(detector_config) | {"label_map": {"human": "person"}}
+    image = image_files.write_two_colour_image(served_images / "image.png").name
+    uploaded = read_config(detector_config) | {"label_map": {"human": "person"}}
 
     assert (
         client.post("/api/v1/session", json={"detector": uploaded}).status_code == 200
@@ -205,13 +201,15 @@ def test_analyze_uses_the_current_session(
     assert person["classifications"] == []
 
 
-def test_apps_read_only_their_own_watch_folder(service_configs, tmp_path) -> None:
+def test_apps_read_only_their_own_watch_folder(
+    service_configs, tmp_path, image_files
+) -> None:
     """Two apps with different watch folders do not share settings: an image that exists only
     in folder A is analysed by app A and left out by app B."""
     folder_a, folder_b = tmp_path / "a", tmp_path / "b"
     folder_a.mkdir()
     folder_b.mkdir()
-    write_two_colour_image(folder_a / "only_in_a.png")
+    image_files.write_two_colour_image(folder_a / "only_in_a.png")
     client_a = _fresh_client(*service_configs, folder_a)
     client_b = _fresh_client(*service_configs, folder_b)
     request = {"image_paths": ["only_in_a.png"]}
@@ -243,7 +241,7 @@ def test_main_serves_the_module_app_on_its_configured_port(monkeypatch) -> None:
 
 
 def test_get_session_builds_it_from_the_env_settings_once(
-    client, service_configs
+    client, service_configs, tiny_service
 ) -> None:
     """The first GET builds the session from the env settings; the next GET shows the same one."""
     detector_config, classifier_config = service_configs
@@ -257,12 +255,12 @@ def test_get_session_builds_it_from_the_env_settings_once(
     detector_card, classifier_card = body["models"]
     assert detector_card["role"] == "detector"
     assert detector_card["type"] == "OnnxDetector"
-    assert detector_card["info"] == DETECTOR_INFO
+    assert detector_card["info"] == tiny_service.DETECTOR_INFO
     assert detector_card["source"] == str(detector_config)
     assert detector_card["labels"] == ["animal", "human"]
     assert classifier_card["role"] == "classifier"
     assert classifier_card["type"] == "OnnxClassifier"
-    assert classifier_card["info"] == CLASSIFIER_INFO
+    assert classifier_card["info"] == tiny_service.CLASSIFIER_INFO
     assert classifier_card["source"] == str(classifier_config)
     assert classifier_card["num_classes"] == 3
     assert "num_classes" not in detector_card and "labels" not in classifier_card
@@ -281,6 +279,26 @@ def editable_configs(client, service_configs, tmp_path) -> tuple[Path, Path]:
     client.app.state.settings.DETECTOR_CONFIG = copies[0]
     client.app.state.settings.CLASSIFIER_CONFIG = copies[1]
     return copies
+
+
+def renamed_deployment(config: Path, bundle: Path, name: str) -> dict:
+    """Copy a bundle and return a config that selects it with new model identity.
+
+    Args:
+        config: Deployment selector of the original bundle.
+        bundle: Directory for the copy.
+        name: New model name written to the copy's manifest.
+
+    Returns:
+        Selector for the renamed copy.
+    """
+    deployment = read_config(config)
+    shutil.copytree(deployment["bundle_path"], bundle)
+    manifest = bundle / "config.yaml"
+    values = read_config(manifest)
+    values["info"]["name"] = name
+    manifest.write_text(yaml.safe_dump(values), encoding="utf-8")
+    return deployment | {"bundle_path": str(bundle)}
 
 
 def _rename_model(config: Path, name: str) -> None:
@@ -317,7 +335,9 @@ def test_post_session_with_uploaded_config_switches_that_model(
     client.get("/api/v1/session")
     _rename_model(env_classifier_config, "edited-classifier")
     uploaded = renamed_deployment(
-        detector_config, tmp_path / "relabelled-detector", "relabelled-detector"
+        detector_config,
+        tmp_path / "relabelled-detector",
+        "relabelled-detector",
     )
     uploaded["label_map"] = {"human": "person"}
 
@@ -340,8 +360,8 @@ def test_post_session_with_both_configs_needs_no_env(service_configs) -> None:
     response = client.post(
         "/api/v1/session",
         json={
-            "detector": config_values(detector_config),
-            "classifier": config_values(classifier_config),
+            "detector": read_config(detector_config),
+            "classifier": read_config(classifier_config),
         },
     )
 
@@ -354,7 +374,7 @@ def test_post_session_with_both_configs_needs_no_env(service_configs) -> None:
 
 def _hub_classifier_values(classifier_config: Path) -> dict:
     """Select a pinned Hub copy of the local classifier bundle."""
-    values = config_values(classifier_config)
+    values = read_config(classifier_config)
     del values["bundle_path"]
     return values | {"hf_repo": "org/rodent-models", "hf_revision": "a" * 40}
 
@@ -372,7 +392,7 @@ def _install_pinned_bundle(cache: Path, classifier_config: Path) -> None:
     """Populate the isolated cache with the classifier bundle at the selected commit."""
     revision = _hub_classifier_values(classifier_config)["hf_revision"]
     snapshot = cache / "models--org--rodent-models" / "snapshots" / revision
-    shutil.copytree(config_values(classifier_config)["bundle_path"], snapshot)
+    shutil.copytree(read_config(classifier_config)["bundle_path"], snapshot)
 
 
 def test_post_session_with_hub_config_loads_the_pinned_bundle(
@@ -417,7 +437,7 @@ def _without(values: dict, key: str) -> dict:
             "detector",
             lambda det, cls: {
                 "type": "SpeciesnetDetector",
-                "info": DETECTOR_INFO,
+                "info": TinyService.DETECTOR_INFO,
                 "preprocessing": {},
                 "conf_limit": 0.1,
                 "hf_repo": "org/speciesnet",
@@ -443,7 +463,7 @@ def test_post_session_with_invalid_config_is_rejected_and_keeps_the_old_session(
     """An invalid uploaded config gives 422 with a message naming the problem; the running
     session stays."""
     old = client.get("/api/v1/session").json()
-    uploaded = make_config(*(config_values(path) for path in service_configs))
+    uploaded = make_config(*(read_config(path) for path in service_configs))
 
     response = client.post("/api/v1/session", json={role: uploaded})
 
@@ -459,7 +479,7 @@ def test_post_session_with_detector_that_renames_animal_is_rejected(
     naming it; the running session stays."""
     detector_config, _ = service_configs
     old = client.get("/api/v1/session").json()
-    uploaded = config_values(detector_config) | {"label_map": {"animal": "critter"}}
+    uploaded = read_config(detector_config) | {"label_map": {"animal": "critter"}}
 
     response = client.post("/api/v1/session", json={"detector": uploaded})
 
@@ -469,21 +489,21 @@ def test_post_session_with_detector_that_renames_animal_is_rejected(
 
 
 def test_post_session_with_gapped_classifier_taxonomy_is_rejected(
-    client, service_configs, tmp_path
+    client, service_configs, tmp_path, onnx_bundles, tiny_service
 ) -> None:
     """A classifier taxonomy with a gap (class_name and genus, nothing between) gives 422; the
     running session stays."""
     _, classifier_config = service_configs
     old = client.get("/api/v1/session").json()
     gapped = [
-        COLOUR_TAXA[0],
+        tiny_service.COLOUR_TAXA[0],
         {"class_name": "Mammalia", "genus": "Mus"},
-        COLOUR_TAXA[2],
+        tiny_service.COLOUR_TAXA[2],
     ]
-    bundle = tiny_models.write_colour_classifier(
-        tmp_path / "gapped", info=CLASSIFIER_INFO, classes=gapped
+    bundle = onnx_bundles.write_colour_classifier(
+        tmp_path / "gapped", info=tiny_service.CLASSIFIER_INFO, classes=gapped
     )
-    uploaded = config_values(classifier_config) | {"bundle_path": str(bundle)}
+    uploaded = read_config(classifier_config) | {"bundle_path": str(bundle)}
 
     response = client.post("/api/v1/session", json={"classifier": uploaded})
 
@@ -492,13 +512,44 @@ def test_post_session_with_gapped_classifier_taxonomy_is_rejected(
     assert client.get("/api/v1/session").json() == old
 
 
+def test_invalid_onnx_reload_keeps_the_running_session(
+    detector_bundle: Path, classifier_bundle: Path, onnx_bundles
+) -> None:
+    """A graph/manifest mismatch is a 422 and the live session still serves its original cards."""
+    # a session needs a detector that outputs `animal`
+    detector = onnx_bundles.deployment(detector_bundle, "detector") | {
+        "label_map": {"rodent": "animal", "person": "human"}
+    }
+    classifier = onnx_bundles.deployment(classifier_bundle, "classifier")
+    app = create_app(Settings(_env_file=None))
+    app.state.session = build_session(
+        ConfigSource.from_request(detector),
+        ConfigSource.from_request(classifier),
+        ModelRegistry.lookup,
+    )
+    client = TestClient(app)
+    before = client.get("/api/v1/session")
+    assert before.status_code == 200
+
+    onnx_bundles.edit_manifest(classifier_bundle, opsets={"ai.onnx": 17})
+    failure = client.post(
+        "/api/v1/session", json={"detector": detector, "classifier": classifier}
+    )
+
+    assert failure.status_code == 422
+    assert "opset" in failure.json()["detail"].lower()
+    after = client.get("/api/v1/session")
+    assert after.status_code == 200
+    assert after.json() == before.json()
+
+
 def test_post_session_with_unknown_role_is_rejected(client, service_configs) -> None:
     """A misspelled role is a 422, not a silent rebuild from env."""
     detector_config, _ = service_configs
     old = client.get("/api/v1/session").json()
 
     response = client.post(
-        "/api/v1/session", json={"detectr": config_values(detector_config)}
+        "/api/v1/session", json={"detectr": read_config(detector_config)}
     )
 
     assert response.status_code == 422
@@ -514,7 +565,8 @@ def test_post_session_with_unset_env_for_an_omitted_role_is_rejected(
     client.app.state.settings.CLASSIFIER_CONFIG = None
 
     response = client.post(
-        "/api/v1/session", json={"detector": config_values(detector_config)}
+        "/api/v1/session",
+        json={"detector": read_config(detector_config)},
     )
 
     assert response.status_code == 422
@@ -557,10 +609,12 @@ def test_get_session_without_env_setting_is_unavailable_until_set(
     assert client.get("/api/v1/session").status_code == 200
 
 
-def test_analyze_without_env_setting_is_unavailable(client, served_images) -> None:
+def test_analyze_without_env_setting_is_unavailable(
+    client, served_images, image_files
+) -> None:
     """/analyze needs the session, too: without a classifier setting it answers 503."""
     client.app.state.settings.CLASSIFIER_CONFIG = None
-    image = write_two_colour_image(served_images / "image.png").name
+    image = image_files.write_two_colour_image(served_images / "image.png").name
 
     response = client.post("/api/v1/analyze", json={"image_paths": [image]})
 

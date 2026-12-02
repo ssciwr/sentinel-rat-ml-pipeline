@@ -18,7 +18,7 @@ from PIL import Image
 from ml_pipeline.core.classifier import Classifier
 from ml_pipeline.core.detector import Detector
 from ml_pipeline.core.types import Classification, ModelMeta, Taxon, Taxonomy
-from tests.taxonomy_support import deepest_rank, probability_vector, weighted_taxa
+from tests.support.taxonomy import TaxonomyKit
 
 PROPERTY_SETTINGS = settings(deadline=None, max_examples=50)
 
@@ -218,9 +218,9 @@ def test_detector_rejects_label_map_keys_that_are_no_labels(make_meta, label_map
 
 
 @PROPERTY_SETTINGS
-@given(case=weighted_taxa(), data=st.data())
+@given(case=TaxonomyKit.weighted_taxa(), data=st.data())
 def test_classifier_reports_passing_classes_or_one_higher_level(
-    image, make_meta, case, data
+    image, make_meta, case, data, taxonomy
 ):
     """For any gap-free hierarchy and normalised probabilities: if classes pass conf_limit, they
     are the result, descending with ties in class order; otherwise all entries are rolled-up taxa
@@ -231,7 +231,7 @@ def test_classifier_reports_passing_classes_or_one_higher_level(
     conf_limit = (
         data.draw(st.integers(0, total - 1), label="limit weight") + 0.5
     ) / total
-    scores = probability_vector(weights)
+    scores = taxonomy.probability_vector(weights)
     classifier = FakeClassifier(
         meta=make_meta(conf_limit), classes=taxa, probabilities=scores
     )
@@ -254,7 +254,7 @@ def test_classifier_reports_passing_classes_or_one_higher_level(
         assert confidences == sorted(confidences, reverse=True)
         # rolled-up sums are float64 and may lie up to a millionth (relative) below the limit
         assert all(c >= conf_limit * (1 - 1e-6) for c in confidences)
-        assert len({deepest_rank(c) for c in classifications}) <= 1
+        assert len({taxonomy.deepest_rank(c) for c in classifications}) <= 1
         assert all(c.species is None and c.common_name is None for c in classifications)
 
 

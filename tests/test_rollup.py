@@ -13,15 +13,10 @@ from hypothesis import strategies as st
 
 from ml_pipeline.core.rollup import TaxonomyRollup
 from ml_pipeline.core.types import Taxon, Taxonomy
-from tests.taxonomy_support import (
-    RANKS,
-    deepest_rank,
-    probability_vector,
-    weighted_taxa,
-)
+from tests.support.taxonomy import TaxonomyKit
 
 PROPERTY_SETTINGS = settings(deadline=None, max_examples=100)
-GENUS = RANKS.index("genus")
+GENUS = TaxonomyKit.RANKS.index("genus")
 
 BIRDS = {"kingdom": "Animalia", "phylum": "Chordata", "class_name": "Aves"}
 PHASIANIDAE = BIRDS | {"order": "Galliformes", "family": "Phasianidae"}
@@ -216,7 +211,7 @@ def passing_level_cases(draw) -> tuple[int, int, list[Taxon], list[int]]:
             Taxon(
                 **{
                     rank: f"n{node}" if i <= level else f"n{node}c{child}"
-                    for i, rank in enumerate(RANKS)
+                    for i, rank in enumerate(TaxonomyKit.RANKS)
                 }
             ),
             weight,
@@ -234,7 +229,7 @@ def passing_level_cases(draw) -> tuple[int, int, list[Taxon], list[int]]:
 
 @PROPERTY_SETTINGS
 @given(case=passing_level_cases())
-def test_node_sums_of_a_level_add_up_to_the_ranked_probability(case):
+def test_node_sums_of_a_level_add_up_to_the_ranked_probability(case, taxonomy):
     """At any level, the sums of its nodes add up to the total probability of the ranked classes."""
     level, node_count, taxa, weights = case
     total = sum(weights)
@@ -243,15 +238,17 @@ def test_node_sums_of_a_level_add_up_to_the_ranked_probability(case):
     )
 
     result = TaxonomyRollup(Taxonomy(taxa)).apply(
-        probability_vector(weights), 19.5 / total
+        taxonomy.probability_vector(weights), 19.5 / total
     )
 
     assert len(result) == node_count
-    assert {deepest_rank(taxon) for taxon, _ in result} == {level}
+    assert {taxonomy.deepest_rank(taxon) for taxon, _ in result} == {level}
     assert sum(confidence for _, confidence in result) == pytest.approx(ranked / total)
 
 
-def _node_weights(taxa: list[Taxon], weights: list[int], level: int) -> Counter:
+def _node_weights(
+    taxa: list[Taxon], weights: list[int], level: int, taxonomy
+) -> Counter:
     """Reference sums of the nodes of one level that can pass when no single class does, keyed
     by the field values of the node's taxon.
 
@@ -260,7 +257,7 @@ def _node_weights(taxa: list[Taxon], weights: list[int], level: int) -> Counter:
     """
     sums = Counter()
     for taxon, weight in zip(taxa, weights):
-        path = [getattr(taxon, rank) for rank in RANKS[: level + 1]]
+        path = [getattr(taxon, rank) for rank in taxonomy.RANKS[: level + 1]]
         if path[level] is not None:
             sums[tuple(path) + (None,) * (len(Taxon.model_fields) - len(path))] += (
                 weight
@@ -269,8 +266,8 @@ def _node_weights(taxa: list[Taxon], weights: list[int], level: int) -> Counter:
 
 
 @PROPERTY_SETTINGS
-@given(case=weighted_taxa(), data=st.data())
-def test_the_deepest_level_with_a_passing_node_is_reported(case, data):
+@given(case=TaxonomyKit.weighted_taxa(), data=st.data())
+def test_the_deepest_level_with_a_passing_node_is_reported(case, data, taxonomy):
     """The result is exactly the passing nodes of the deepest level, from genus upward, that
     has any; it is empty if no level has one."""
     taxa, weights = case
@@ -279,12 +276,12 @@ def test_the_deepest_level_with_a_passing_node_is_reported(case, data):
     limit = data.draw(st.integers(max(weights), total - 1), label="limit weight")
 
     result = TaxonomyRollup(Taxonomy(taxa)).apply(
-        probability_vector(weights), (limit + 0.5) / total
+        taxonomy.probability_vector(weights), (limit + 0.5) / total
     )
 
     expected = {}
     for level in range(GENUS, -1, -1):
-        sums = _node_weights(taxa, weights, level)
+        sums = _node_weights(taxa, weights, level, taxonomy)
         expected = {
             node: weight / total for node, weight in sums.items() if weight > limit
         }
@@ -299,7 +296,7 @@ def test_the_deepest_level_with_a_passing_node_is_reported(case, data):
 
 
 def _node_beside_rankless_class(
-    weights: list[int], rankless_weight: int
+    weights: list[int], rankless_weight: int, taxonomy
 ) -> tuple[list[dict], torch.Tensor, float]:
     """Species of one genus plus one rankless class, with float32 probabilities proportional to
     the weights. The genus is the only node at any level, so its sum is that of its species.
@@ -310,7 +307,7 @@ def _node_beside_rankless_class(
     taxa = [_species(PAVO, f"species {index}") for index in range(len(weights))] + [
         {"common_name": "blank"}
     ]
-    probabilities = probability_vector([*weights, rankless_weight])
+    probabilities = taxonomy.probability_vector([*weights, rankless_weight])
     return taxa, probabilities, sum(weights) / (sum(weights) + rankless_weight)
 
 
@@ -326,11 +323,13 @@ def exact_sum_cases(draw) -> tuple[list[int], int]:
 
 @PROPERTY_SETTINGS
 @given(case=exact_sum_cases())
-def test_node_summing_to_the_limit_on_paper_is_reported(case):
+def test_node_summing_to_the_limit_on_paper_is_reported(case, taxonomy):
     """Float32 rounding must not push a sum that equals `conf_limit` exactly below it, whatever
     the number of summed classes."""
     weights, rankless_weight = case
-    taxa, probabilities, limit = _node_beside_rankless_class(weights, rankless_weight)
+    taxa, probabilities, limit = _node_beside_rankless_class(
+        weights, rankless_weight, taxonomy
+    )
     assert probabilities.max() < limit
 
     result = TaxonomyRollup(Taxonomy(taxa)).apply(probabilities, limit)
@@ -339,10 +338,10 @@ def test_node_summing_to_the_limit_on_paper_is_reported(case):
 
 
 @pytest.mark.parametrize("class_count", [2, 1000])
-def test_node_clearly_below_the_limit_is_not_reported(class_count):
+def test_node_clearly_below_the_limit_is_not_reported(class_count, taxonomy):
     """A sum below the limit by 1e-5 (relative) is too far off to be rounding."""
     taxa, probabilities, node_sum = _node_beside_rankless_class(
-        [1] * class_count, rankless_weight=1
+        [1] * class_count, rankless_weight=1, taxonomy=taxonomy
     )
 
     result = TaxonomyRollup(Taxonomy(taxa)).apply(probabilities, node_sum * (1 + 1e-5))

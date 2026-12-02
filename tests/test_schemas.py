@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from ml_pipeline.api.schemas import SessionRequest
 from ml_pipeline.core.types import Classification, Taxon, Taxonomy
 from ml_pipeline.session.schemas import ClassifierCard, DetectorCard, SessionInfo
-from tests.taxonomy_support import RANKS, gap_free_taxa
+from tests.support.taxonomy import TaxonomyKit
 
 BROWN_RAT = {
     "kingdom": "Animalia",
@@ -69,19 +69,21 @@ def test_taxonomy_rejects_empty_and_malformed_lists(entries):
 def gapped_taxonomies(draw) -> tuple[list[Taxon], Taxon, int, list[str]]:
     """Gap-free taxonomy entries, one entry with a gap, the index to insert it at, and the
     ranks it lacks between its highest and deepest known rank, from the top down."""
-    entries = draw(st.lists(gap_free_taxa(), min_size=1, max_size=4))
-    top = draw(st.integers(0, len(RANKS) - 3))
-    bottom = draw(st.integers(top + 2, len(RANKS) - 1))
-    missing = draw(st.sets(st.sampled_from(RANKS[top + 1 : bottom]), min_size=1))
+    entries = draw(st.lists(TaxonomyKit.gap_free_taxa(), min_size=1, max_size=4))
+    top = draw(st.integers(0, len(TaxonomyKit.RANKS) - 3))
+    bottom = draw(st.integers(top + 2, len(TaxonomyKit.RANKS) - 1))
+    missing = draw(
+        st.sets(st.sampled_from(TaxonomyKit.RANKS[top + 1 : bottom]), min_size=1)
+    )
     gapped = Taxon(
         **{
             rank: f"gapped {rank}"
-            for rank in RANKS[top : bottom + 1]
+            for rank in TaxonomyKit.RANKS[top : bottom + 1]
             if rank not in missing
         }
     )
     index = draw(st.integers(0, len(entries)))
-    return entries, gapped, index, sorted(missing, key=RANKS.index)
+    return entries, gapped, index, sorted(missing, key=TaxonomyKit.RANKS.index)
 
 
 @settings(deadline=None, max_examples=100)
