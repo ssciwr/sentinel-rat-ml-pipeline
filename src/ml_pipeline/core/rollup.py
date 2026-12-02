@@ -52,8 +52,8 @@ class TaxonomyRollup:
         taxonomy: One taxonomy entry per class, in class order.
     """
 
-    # Relative float tolerance of the limit check. The rounding error of a node sum grows with the
-    # number of summed classes, so a sum that equals the limit on paper must still pass.
+    # Relative float tolerance of the limit check. The rounding error of a sum grows with the
+    # number of summed probabilities, so a sum that equals the limit on paper must still pass.
     _CONF_LIMIT_TOLERANCE = 1e-6
 
     def __init__(self, taxonomy: Taxonomy):
@@ -64,12 +64,25 @@ class TaxonomyRollup:
             for depth in range(Taxonomy.RANKS.index("genus"), -1, -1)
         ]
 
+    @classmethod
+    def limit_threshold(cls, conf_limit: float) -> float:
+        """The smallest probability sum that counts as reaching a confidence limit.
+
+        Args:
+            conf_limit: Minimum confidence of a reported taxon.
+
+        Returns:
+            `conf_limit * (1 - 1e-6)`: a float tolerance, so a sum equal to the limit on paper
+            passes.
+        """
+        return conf_limit * (1 - cls._CONF_LIMIT_TOLERANCE)
+
     def apply(
         self, probabilities: torch.Tensor, conf_limit: float
     ) -> list[tuple[Taxon, float]]:
         """Roll one probability vector up to the deepest level with a confident enough taxon.
 
-        Meant for vectors in which no single class reaches `conf_limit`.
+        Meant for vectors in which no single class reaches `limit_threshold(conf_limit)`.
 
         Args:
             probabilities: `[C]` CPU tensor with the probability of each class.
@@ -77,13 +90,12 @@ class TaxonomyRollup:
 
         Returns:
             `(taxon, summed probability)` of every node of that level with a sum >=
-            `conf_limit * (1 - 1e-6)` (a float tolerance, so a sum equal to the limit on paper
-            passes; the reported float64 sum can lie up to that relative amount below
-            `conf_limit`), largest sum first; equal sums are ordered by the nodes' lowest class index. A taxon
-            has the ranks down to its level; all other fields are `None`. Empty if no level has
-            such a node.
+            `limit_threshold(conf_limit)` (so the reported float64 sum can lie slightly below
+            `conf_limit`), largest sum first; equal sums are ordered by the nodes' lowest class
+            index. A taxon has the ranks down to its level; all other fields are `None`. Empty if
+            no level has such a node.
         """
-        threshold = conf_limit * (1 - self._CONF_LIMIT_TOLERANCE)
+        threshold = self.limit_threshold(conf_limit)
         for level in self._levels:
             nodes = level.passing_nodes(probabilities, threshold)
             if nodes:

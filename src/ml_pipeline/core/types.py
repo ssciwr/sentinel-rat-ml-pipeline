@@ -138,6 +138,7 @@ class ModelMeta:
     Attributes:
         info: Name, version and description of the model.
         conf_limit: Minimum confidence of returned detections / classifications, in [0, 1].
+            Classifications may lie up to a relative 1e-6 below it (float tolerance).
         weights: Where the model's weights come from (a path, an id or a Hub reference).
         card: The model card text.
     """

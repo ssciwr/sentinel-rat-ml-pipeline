@@ -32,6 +32,7 @@ class ModelConfig(BaseModel):
     Attributes:
         type: Name of the model class.
         conf_limit: Minimum confidence of returned detections / classifications, in [0, 1].
+            Classifications may lie up to a relative 1e-6 below it (float tolerance).
     """
 
     # configs come from files and clients: a misspelled key must be an error, not ignored

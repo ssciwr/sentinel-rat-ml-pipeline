@@ -9,11 +9,41 @@ class PayloadChecks:
     """Assertions on what the models' `predict` returns."""
 
     @staticmethod
-    def rolled_up_passes(
+    def reaching(
         classifications: list[Classification], conf_limit: float
+    ) -> list[Classification]:
+        """The classifications that reach conf_limit: probabilities are float sums, so they may
+        lie up to one millionth (relative) below it."""
+        return [c for c in classifications if c.confidence >= conf_limit * (1 - 1e-6)]
+
+    def all_reach(
+        self, classifications: list[Classification], conf_limit: float
     ) -> None:
-        """Rolled-up sums are float64 and may lie up to one millionth (relative) below conf_limit."""
-        assert all(c.confidence >= conf_limit * (1 - 1e-6) for c in classifications)
+        """Every classification reaches conf_limit (see `reaching`)."""
+        assert self.reaching(classifications, conf_limit) == classifications
+
+    @staticmethod
+    def each_taxon_once(
+        everything: list[Classification], taxa: list[Taxon], probabilities: list[float]
+    ) -> None:
+        """`everything` (a result at conf_limit 0) lists every distinct taxon of the outputs
+        (`taxa` and `probabilities`, per output) exactly once, with the sum of its outputs'
+        probabilities, descending; equal ones are in the order of their first outputs."""
+
+        def identity(taxon: Taxon) -> tuple:
+            return tuple(taxon.model_dump(exclude={"confidence"}).values())
+
+        sums = {}  # in the order of the first outputs
+        for taxon, probability in zip(taxa, probabilities, strict=True):
+            sums[identity(taxon)] = sums.get(identity(taxon), 0.0) + probability
+        reported = {identity(c): c.confidence for c in everything}
+        assert len(everything) == len(sums)
+        assert reported == pytest.approx(sums)
+        # ordered by the reported values: sums that are equal on paper may differ by rounding.
+        # sorted() is stable, so ties keep the order of the first outputs
+        assert [identity(c) for c in everything] == sorted(
+            sums, key=lambda taxon: -reported[taxon]
+        )
 
     def classifier_payload(
         self,
@@ -42,11 +72,11 @@ class PayloadChecks:
             confidences = [c.confidence for c in result]
             assert confidences == sorted(confidences, reverse=True)
             assert all(isinstance(c, Classification) for c in result)
-        passing = [c for c in everything if c.confidence >= conf_limit]
+        passing = self.reaching(everything, conf_limit)
         if passing:
             assert classifications == passing
         else:
-            self.rolled_up_passes(classifications, conf_limit)
+            self.all_reach(classifications, conf_limit)
             assert all(
                 c.species is None and c.common_name is None for c in classifications
             )

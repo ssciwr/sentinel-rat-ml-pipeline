@@ -11,13 +11,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from PIL import Image
 
 from ml_pipeline.core.classifier import Classifier
 from ml_pipeline.core.detector import Detector
-from ml_pipeline.core.types import Classification, ModelMeta, Taxon, Taxonomy
+from ml_pipeline.core.types import ModelMeta, Taxon, Taxonomy
 from tests.support.taxonomy import TaxonomyKit
 
 PROPERTY_SETTINGS = settings(deadline=None, max_examples=50)
@@ -212,15 +212,33 @@ def test_detector_rejects_label_map_keys_that_are_no_labels(make_meta, label_map
 # ----------------------------------------------------------------------- Classifier
 
 
+@st.composite
+def repeating_weighted_taxa(draw) -> tuple[list[Taxon], list[int]]:
+    """Taxa of a classifier, drawn from a few so that outputs often name the same one, and a
+    positive integer weight each."""
+    pool = draw(st.lists(TaxonomyKit.gap_free_taxa(), min_size=1, max_size=3))
+    outputs = draw(
+        st.lists(
+            st.tuples(st.sampled_from(pool), st.integers(1, 20)),
+            min_size=1,
+            max_size=8,
+        )
+    )
+    return [taxon for taxon, _ in outputs], [weight for _, weight in outputs]
+
+
 @PROPERTY_SETTINGS
-@given(case=TaxonomyKit.weighted_taxa(), data=st.data())
+@given(
+    case=st.one_of(TaxonomyKit.weighted_taxa(), repeating_weighted_taxa()),
+    data=st.data(),
+)
 def test_classifier_reports_passing_classes_or_one_higher_level(
-    image, make_meta, case, data, taxonomy
+    image, make_meta, case, data, taxonomy, payload_checks
 ):
-    """For any gap-free hierarchy and normalised probabilities: at conf_limit 0 every class is
-    listed with its probability, descending with ties in class order. If classes pass conf_limit,
-    they are the result; otherwise all entries are rolled-up taxa that pass the limit and share
-    one rank depth."""
+    """For any gap-free hierarchy and normalised probabilities: at conf_limit 0 every taxon is
+    listed once with the summed probability of the outputs naming it, descending with ties in
+    class order. If taxa pass conf_limit, they are the result; otherwise all entries are
+    rolled-up taxa that pass the limit and share one rank depth."""
     taxa, weights = case
     total = sum(weights)
     # half a weight step between two integers: no comparison depends on float32 rounding
@@ -237,22 +255,113 @@ def test_classifier_reports_passing_classes_or_one_higher_level(
         meta=make_meta(0.0), classes=taxa, probabilities=scores
     ).predict(image)
 
-    values = scores.tolist()
-    # sorted() is stable, so ties keep the class order
-    assert everything == [
-        Classification(**taxa[i].model_dump(), confidence=values[i])
-        for i in sorted(range(len(values)), key=lambda i: -values[i])
-    ]
+    payload_checks.each_taxon_once(everything, taxa, scores.tolist())
     passing = [c for c in everything if c.confidence >= conf_limit]
     if passing:
         assert classifications == passing
     else:
         confidences = [c.confidence for c in classifications]
         assert confidences == sorted(confidences, reverse=True)
-        # rolled-up sums are float64 and may lie up to a millionth (relative) below the limit
-        assert all(c >= conf_limit * (1 - 1e-6) for c in confidences)
+        payload_checks.all_reach(classifications, conf_limit)
         assert len({taxonomy.deepest_rank(c) for c in classifications}) <= 1
         assert all(c.species is None and c.common_name is None for c in classifications)
+
+
+@PROPERTY_SETTINGS
+@given(parts=st.lists(st.integers(1, 20), min_size=2, max_size=5), data=st.data())
+def test_classifier_compares_the_summed_probability_of_a_taxon_with_the_limit(
+    image, make_meta, parts, data, taxonomy
+):
+    """A taxon whose outputs are each below conf_limit but reach it together is returned
+    itself, with its common name, not rolled up."""
+    repeated = species("a").model_copy(update={"common_name": "a rat"})
+    other_weight = data.draw(st.integers(1, max(parts)), label="other weight")
+    weights = [parts[0], other_weight, *parts[1:]]
+    taxa = [repeated, species("b"), *[repeated] * (len(parts) - 1)]
+    total = sum(weights)
+    # half a weight step between two integers: no comparison depends on float32 rounding
+    limit_weight = data.draw(st.integers(max(parts), sum(parts) - 1), label="limit")
+
+    (classification,) = FakeClassifier(
+        meta=make_meta((limit_weight + 0.5) / total),
+        classes=taxa,
+        probabilities=taxonomy.probability_vector(weights),
+    ).predict(image)
+
+    assert classification.model_dump(exclude={"confidence"}) == repeated.model_dump()
+    assert classification.confidence == pytest.approx(sum(parts) / total)
+
+
+@st.composite
+def decimal_parts(draw) -> list[int]:
+    """Probabilities in thousandths of two or three outputs, together at most 1."""
+    count = draw(st.integers(2, 3))
+    return draw(st.lists(st.integers(1, 1000 // count), min_size=count, max_size=count))
+
+
+def classify_split_species(
+    image, make_meta, parts: list[int], conf_limit: float
+) -> tuple[Taxon, list[Taxon]]:
+    """Classify with one species spread over outputs of `parts` thousandths and another species
+    of the same genus holding the rest; return the spread species and the classifications."""
+    spread = species("a")
+    classifications = FakeClassifier(
+        meta=make_meta(conf_limit),
+        classes=[species("b"), *[spread] * len(parts)],
+        probabilities=[(1000 - sum(parts)) / 1000, *(part / 1000 for part in parts)],
+    ).predict(image)
+    return spread, classifications
+
+
+@PROPERTY_SETTINGS
+@given(parts=decimal_parts())
+@example(parts=[120, 240])  # the float32 sum is just below 0.36
+@example(parts=[3] * 164)  # a float32 sum drifts further the more outputs there are
+def test_classifier_returns_a_taxon_whose_sum_equals_the_limit_on_paper(
+    image, make_meta, parts
+):
+    """Float rounding must not push a taxon below a limit that its outputs reach exactly."""
+    spread, classifications = classify_split_species(
+        image, make_meta, parts, sum(parts) / 1000
+    )
+
+    assert spread.model_dump() in [
+        c.model_dump(exclude={"confidence"}) for c in classifications
+    ]
+
+
+@PROPERTY_SETTINGS
+@given(parts=decimal_parts())
+def test_classifier_does_not_return_a_taxon_clearly_below_the_limit(
+    image, make_meta, parts
+):
+    """A sum below the limit by 1e-4 (relative) is too far off to be rounding. (A limit above
+    1 is no valid config, but the fake takes it.)"""
+    spread, classifications = classify_split_species(
+        image, make_meta, parts, sum(parts) / 1000 * (1 + 1e-4)
+    )
+
+    assert spread.species not in [c.species for c in classifications]
+
+
+@pytest.mark.parametrize(
+    "taxa",
+    [
+        [Taxon(common_name="blank"), Taxon(common_name="vehicle")],
+        [species("a"), species("a").model_copy(update={"common_name": "a rat"})],
+    ],
+    ids=["rankless", "same ranks"],
+)
+def test_classifier_keeps_taxa_apart_that_differ_in_their_common_name(
+    image, make_meta, taxa
+):
+    """The common name is part of a taxon's identity."""
+    classifications = FakeClassifier(
+        meta=make_meta(0.0), classes=taxa, probabilities=[0.75, 0.25]
+    ).predict(image)
+
+    assert [c.common_name for c in classifications] == [t.common_name for t in taxa]
+    assert [c.confidence for c in classifications] == [0.75, 0.25]
 
 
 def test_classifier_orders_passing_classes_descending_with_ties_in_class_order(
