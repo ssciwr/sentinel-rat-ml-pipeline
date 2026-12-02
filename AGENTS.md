@@ -67,6 +67,16 @@ The main agent acts as an orchestrator, not an implementer.
 - Do not make unapproved changes to the specification.
 - Require concise, evidence-based subagent reports.
 
+## Subagent briefs
+
+A subagent starts with an empty context, and every file it reads is paid again on each of its later tool calls. Briefs are therefore narrow:
+
+- **Excerpts over reading lists.** Paste the code under change and the spec rules that apply; name exact `file:line` locations for everything else (tests to turn green, doc passages to edit). Point to a whole file only when the step needs all of it.
+- **Scope.** Name the files the subagent may change, and what is out of scope (e.g. other uncommitted work in the tree).
+- **Proportional checks.** A red-phase soundness check against a throwaway reference implementation is only for new behaviour whose red reason the failure message does not already show.
+- **Model.** Implementation runs on the `implementer` subagent, which uses the cheaper model tier; the orchestrator picks a stronger model only when a step needs it.
+- **Reports.** A few lines per item, plus the commands and counts.
+
 ## Workflow
 
 When implementing features, work like this:
@@ -74,9 +84,9 @@ When implementing features, work like this:
 - use the test driven development paradigm
 - after the user gives you the requirements, use the following process when tasked with implementation:
     1) plan: Write a plan for implementation including the test list and -functionality (one line per behaviour, Hypothesis candidates marked). Ask the human to approve plan and test list in one stop.
-    2) tests: an implementation subagent writes the approved test list and confirms it is red for the right reason (missing code, not test bugs).
-    3) implementation: an implementation subagent writes the minimal code that turns the tests green: only what the plan and tests require, no speculative helpers or compatibility shims.
-    4) review: the reviewer subagent reviews tests and implementation together, at most 2 rounds. Blockers and should-fix findings are fixed and re-reviewed; nits are fixed by the implementation subagent without another round.
+    2) tests: the implementer subagent writes the approved test list and confirms it is red for the right reason (missing code, not test bugs).
+    3) implementation: the implementer subagent writes the minimal code that turns the tests green: only what the plan and tests require, no speculative helpers or compatibility shims.
+    4) review: the reviewer subagent reviews tests and implementation together, at most 2 rounds. Blockers and should-fix findings are fixed and re-reviewed; nits are fixed by the implementer subagent without another round.
     5) refactor: run the refactorer subagent only when the review flags unneeded complexity; its result gets one review round.
     6) final human review, iterate until the human approves
 - the human sees the tests again only with the final result, unless writing or reviewing them raises a specification question
