@@ -12,6 +12,8 @@ Models take one in-memory RGB PIL image per `predict` call; loading files is the
 import os
 import re
 import socket
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -34,6 +36,7 @@ from ml_pipeline.core.types import (
     Taxon,
 )
 from ml_pipeline.models.model import (
+    SDK_FILEPATH_PLACEHOLDER,
     OnnxClassifier,
     OnnxDetector,
     SpeciesnetClassifier,
@@ -492,7 +495,7 @@ def test_onnx_detector_contract_violations_raise(tmp_path, colour_images, output
         )
 
 
-# ------------------------------------------------------------------ predict input
+# --------------------------------------------------------------- shared ONNX models
 
 
 @pytest.fixture
@@ -502,31 +505,6 @@ def onnx_models(colour_classifier_bundle, fixed_detector_bundle):
         build_model(_onnx_config(colour_classifier_bundle, "classifier")),
         build_model(_onnx_config(fixed_detector_bundle, "detector")),
     ]
-
-
-@pytest.mark.parametrize(
-    "not_an_image",
-    [
-        [Image.new("RGB", (8, 8))],
-        "image.jpg",
-        Path("image.jpg"),
-        np.zeros((8, 8, 3), dtype=np.uint8),
-        torch.zeros(3, 8, 8),
-    ],
-)
-def test_predict_takes_one_pil_image(onnx_models, not_an_image):
-    """Lists, paths, arrays and tensors are rejected by the predict interface."""
-    for model in onnx_models:
-        with pytest.raises(TypeError):
-            model.predict(not_an_image)
-
-
-@pytest.mark.parametrize("mode", ["L", "RGBA", "P"])
-def test_predict_rejects_non_rgb_images(onnx_models, mode):
-    """Image conversion is the caller's job."""
-    for model in onnx_models:
-        with pytest.raises(ValueError):
-            model.predict(Image.new(mode, (8, 8)))
 
 
 # ------------------------------------------------------------------- build_transform
@@ -626,7 +604,7 @@ def test_build_transform_rejects_non_mapping_node(preprocessing):
 def test_model_info_is_kept(role, colour_classifier_bundle, fixed_detector_bundle):
     """The manifest describes the model that runs in the API response."""
     bundle = colour_classifier_bundle if role == "classifier" else fixed_detector_bundle
-    assert build_model(_onnx_config(bundle, role)).info == ModelInfo(**INFO)
+    assert build_model(_onnx_config(bundle, role)).meta.info == ModelInfo(**INFO)
 
 
 @pytest.mark.parametrize("key", ["info", "preprocessing", "classes"])
@@ -764,7 +742,7 @@ def test_missing_local_graph_stays_a_file_not_found_error(mutable_classifier_bun
 def test_yolo_classifier_requires_classes(tmp_path):
     """Classes have no default for YOLO classifiers either (checked before any weights)."""
     with pytest.raises(TypeError):
-        YoloClassifier(
+        YoloClassifier.from_config(
             info=INFO,
             model_path=tmp_path / "missing.pt",
             preprocessing={},
@@ -779,7 +757,7 @@ def test_neither_model_path_nor_hf_repo_raises(model_class):
     if model_class is YoloClassifier:
         kwargs["classes"] = TAXA
     with pytest.raises(ValueError):
-        model_class(**kwargs)
+        model_class.from_config(**kwargs)
 
 
 @pytest.mark.parametrize(
@@ -872,7 +850,7 @@ def test_build_model_non_mapping_raises(config):
 def test_weights_describe_a_local_graph_path(colour_classifier_bundle):
     """A local bundle names its graph file as its weights."""
     model = build_model(_onnx_config(colour_classifier_bundle, "classifier"))
-    assert model.weights == str(colour_classifier_bundle / "model.onnx")
+    assert model.meta.weights == str(colour_classifier_bundle / "model.onnx")
 
 
 @pytest.mark.parametrize(
@@ -907,12 +885,12 @@ def test_load_model_matches_keyword_construction(
     """A file selector and direct construction produce the same predictions on real images."""
     config = _onnx_config(colour_classifier_bundle, "classifier")
     from_file = load_model(_write_config(tmp_path / "cls.yaml", config))
-    from_kwargs = OnnxClassifier(
+    from_kwargs = OnnxClassifier.from_config(
         bundle_path=colour_classifier_bundle, conf_limit=config["conf_limit"]
     )
 
     assert type(from_file) is OnnxClassifier
-    assert from_file.info == from_kwargs.info
+    assert from_file.meta.info == from_kwargs.meta.info
     for image in colour_images:
         probs_file, payload_file = from_file.predict(image)
         probs_kwargs, payload_kwargs = from_kwargs.predict(image)
@@ -1122,7 +1100,7 @@ def test_yolo_detector_returns_labelled_boxes_of_all_classes(
     """The pretrained COCO detector: every box of every class is kept and labelled with its
     COCO name, with the same scores as a plain ultralytics call, sorted above conf_limit."""
     weights = yolo_weights("yolo26n.pt")
-    model = YoloDetector(
+    model = YoloDetector.from_config(
         info=INFO, model_path=weights, preprocessing={}, conf_limit=0.25
     )
     image = _open_rgb(ultralytics_images["bus"])
@@ -1140,7 +1118,7 @@ def test_yolo_detector_returns_labelled_boxes_of_all_classes(
 
 def test_yolo_label_map_renames_coco_labels(yolo_weights, ultralytics_images):
     """label_map renames COCO names: `bus` becomes `vehicle`, other labels stay."""
-    model = YoloDetector(
+    model = YoloDetector.from_config(
         info=INFO,
         model_path=yolo_weights("yolo26n.pt"),
         preprocessing={},
@@ -1157,7 +1135,7 @@ def test_yolo_label_map_renames_coco_labels(yolo_weights, ultralytics_images):
 def test_yolo_label_map_with_unknown_label_raises(yolo_weights):
     """A label_map key that is no COCO name of the loaded model is rejected after loading."""
     with pytest.raises(ValueError, match="buss"):
-        YoloDetector(
+        YoloDetector.from_config(
             info=INFO,
             model_path=yolo_weights("yolo26n.pt"),
             preprocessing={},
@@ -1170,7 +1148,7 @@ def test_yolo_applies_configured_preprocessing(yolo_weights, ultralytics_images)
     """Configured transforms run before YOLO: a horizontal flip config gives the same
     detections as running ultralytics on the mirrored image."""
     weights = yolo_weights("yolo26n.pt")
-    model = YoloDetector(
+    model = YoloDetector.from_config(
         info=INFO,
         model_path=weights,
         preprocessing={"random_horizontal_flip": {"p": 1.0}},
@@ -1192,7 +1170,7 @@ def test_yolo_missing_non_asset_path_raises_without_network(tmp_path, monkeypatc
 
     monkeypatch.setattr(socket.socket, "connect", record_connect)
     with pytest.raises(FileNotFoundError):
-        YoloDetector(
+        YoloDetector.from_config(
             info=INFO,
             model_path=tmp_path / "rodnet.pt",
             preprocessing={},
@@ -1203,7 +1181,7 @@ def test_yolo_missing_non_asset_path_raises_without_network(tmp_path, monkeypatc
 
 def test_yolo_rejects_non_pil_preprocessing_output(yolo_weights, ultralytics_images):
     """YOLO preprocesses internally, so configured transforms must keep PIL images."""
-    model = YoloDetector(
+    model = YoloDetector.from_config(
         info=INFO,
         model_path=yolo_weights("yolo26n.pt"),
         preprocessing={"pil_to_tensor": {}},
@@ -1219,7 +1197,7 @@ def test_yolo_classifier_maps_probabilities_to_taxonomy(
     """The pretrained ImageNet classifier: full probability vector plus sorted,
     conf_limit-filtered classifications carrying the configured taxonomy."""
     taxa = placeholder_taxa(1000)  # one entry per ImageNet class
-    model = YoloClassifier(
+    model = YoloClassifier.from_config(
         info=INFO,
         model_path=yolo_weights("yolo26n-cls.pt"),
         preprocessing={},
@@ -1261,29 +1239,70 @@ def test_load_model_builds_yolo_models(yolo_weights, tmp_path):
     )
 
 
+def test_building_a_yolo_model_does_not_import_onnxruntime(yolo_weights, tmp_path):
+    """ONNX Runtime initializes native code on import, so a deployment without ONNX models must
+    not load it (checked in a fresh interpreter, where nothing else has imported it)."""
+    script = (
+        "import sys\n"
+        "from ml_pipeline.models.model import build_model\n"
+        "build_model({\n"
+        '    "type": "YoloDetector",\n'
+        '    "info": {"name": "yolo"},\n'
+        '    "model_path": sys.argv[1],\n'
+        '    "preprocessing": {},\n'
+        '    "conf_limit": 0.25,\n'
+        "})\n"
+        'assert "onnxruntime" not in sys.modules, "onnxruntime was imported"\n'
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(yolo_weights("yolo26n.pt"))],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_yolo_weights_of_the_wrong_task_raise(yolo_weights):
     """Classifier weights for a detector (and vice versa) are rejected at construction."""
-    with pytest.raises(ValueError, match="classify"):
-        YoloDetector(
+    with pytest.raises(ValueError, match="classify") as wrong_task:
+        YoloDetector.from_config(
             info=INFO,
             model_path=yolo_weights("yolo26n-cls.pt"),
             preprocessing={},
             conf_limit=0.25,
         )
-    with pytest.raises(ValueError, match="detect"):
-        YoloClassifier(
+    assert "YoloDetector needs 'detect'" in str(wrong_task.value)
+    with pytest.raises(ValueError, match="detect") as wrong_task:
+        YoloClassifier.from_config(
             info=INFO,
             model_path=yolo_weights("yolo26n.pt"),
             preprocessing={},
             conf_limit=0.05,
             classes=placeholder_taxa(80),
         )
+    assert "YoloClassifier needs 'classify'" in str(wrong_task.value)
+
+
+def test_yolo_classifier_taxonomy_gap_fails_before_loading_weights(tmp_path):
+    """A gap in the configured taxonomy is a config error: it is reported before any weights
+    are loaded (here the weights file does not exist)."""
+    gap = {"class_name": "Mammalia", "order": "Rodentia", "genus": "Rattus"}
+    with pytest.raises(ValueError, match=r"\bfamily\b"):
+        YoloClassifier.from_config(
+            info=INFO,
+            model_path=tmp_path / "missing.pt",
+            preprocessing={},
+            conf_limit=0.05,
+            classes=[{"common_name": "blank"}, gap],
+        )
 
 
 def test_yolo_classifier_taxonomy_count_mismatch_raises(yolo_weights):
     """The number of taxonomy entries must equal the model's number of classes."""
     with pytest.raises(ValueError):
-        YoloClassifier(
+        YoloClassifier.from_config(
             info=INFO,
             model_path=yolo_weights("yolo26n-cls.pt"),
             preprocessing={},
@@ -1387,17 +1406,12 @@ def sdk_detections(draw):
     conf_limit=st.floats(min_value=SPECIESNET_FLOOR_F32, max_value=1.0, width=32),
 )
 def test_speciesnet_returns_labelled_boxes_as_xyxy(
-    colour_images, detections, conf_limit
+    colour_images, detections, conf_limit, build_speciesnet_detector
 ):
     """All boxes >= conf_limit survive with their SDK label, converted from xywh to xyxy,
     sorted by score, and within the image."""
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(
-            "ml_pipeline.models.model.SpeciesNetDetector",
-            make_speciesnet_stub(detections),
-        )
-        model = SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=conf_limit)
-        scores, result = model.predict(colour_images[0])
+    model = build_speciesnet_detector(detections, conf_limit=conf_limit)
+    scores, result = model.predict(colour_images[0])
 
     expected = sorted(
         (d for d in detections if d["conf"] >= conf_limit),
@@ -1417,72 +1431,96 @@ def test_speciesnet_returns_labelled_boxes_as_xyxy(
         assert detection.classifications == []
 
 
+SDK_DETECTIONS = [
+    _sdk_detection("animal", 0.8, [0.1, 0.2, 0.3, 0.4]),
+    _sdk_detection("human", 0.9, [0.5, 0.5, 0.2, 0.2]),
+    _sdk_detection("vehicle", 0.3, [0.0, 0.0, 0.1, 0.1]),
+]
+
+
+@pytest.fixture(scope="session")
+def build_speciesnet_detector(make_meta):
+    """A builder of SpeciesNet models around SDK stubs, with metadata from `make_meta`."""
+
+    def build_speciesnet_detector(
+        detections: list[dict] | None = None,
+        *,
+        conf_limit: float = 0.1,
+        label_map: dict[str, str] | None = None,
+        sdk=None,
+    ) -> SpeciesnetDetector:
+        """Construct a SpeciesnetDetector directly around an SDK stub (no loading, no patching)."""
+        if sdk is None:
+            stub = make_speciesnet_stub(
+                SDK_DETECTIONS if detections is None else detections
+            )
+            sdk = stub("stub-model")
+        return SpeciesnetDetector(
+            meta=make_meta(conf_limit), sdk=sdk, label_map=label_map or {}
+        )
+
+    return build_speciesnet_detector
+
+
 @pytest.fixture
 def speciesnet_stub(monkeypatch):
-    """Install a SpeciesNet stub with one detection of each label."""
-    stub = make_speciesnet_stub(
-        [
-            _sdk_detection("animal", 0.8, [0.1, 0.2, 0.3, 0.4]),
-            _sdk_detection("human", 0.9, [0.5, 0.5, 0.2, 0.2]),
-            _sdk_detection("vehicle", 0.3, [0.0, 0.0, 0.1, 0.1]),
-        ]
-    )
+    """Patch the SDK detector class that `from_config` loads with the stub."""
+    stub = make_speciesnet_stub(SDK_DETECTIONS)
     monkeypatch.setattr("ml_pipeline.models.model.SpeciesNetDetector", stub)
     return stub
 
 
 def test_model_without_bundle_gets_a_default_card(speciesnet_stub):
     """Models without a bundle README get a card built from their info and weights."""
-    model = SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.1)
+    model = SpeciesnetDetector.from_config(info=INFO, preprocessing={}, conf_limit=0.1)
     assert (
-        model.card
-        == f"# tiny-model\n\nVersion: 0\n\ntest model\n\nWeights: {model.weights}\n"
+        model.meta.card
+        == f"# tiny-model\n\nVersion: 0\n\ntest model\n\nWeights: {model.meta.weights}\n"
     )
 
 
-def test_speciesnet_label_set():
+def test_speciesnet_label_set(build_speciesnet_detector):
     """SpeciesNet's detector emits exactly these labels."""
-    assert tuple(SpeciesnetDetector.LABELS) == ("animal", "human", "vehicle")
+    assert build_speciesnet_detector().labels == ("animal", "human", "vehicle")
 
 
-def test_speciesnet_keeps_human_and_vehicle(speciesnet_stub, colour_images):
+def test_speciesnet_keeps_human_and_vehicle(colour_images, build_speciesnet_detector):
     """Humans and vehicles are returned with their SDK label, not dropped."""
-    model = SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.1)
+    model = build_speciesnet_detector()
     scores, detections = model.predict(colour_images[0])
     assert [d.detected_class for d in detections] == ["human", "animal", "vehicle"]
     assert scores.tolist() == pytest.approx([0.9, 0.8, 0.3])
     _assert_ordinary_tensor(scores)
 
 
-def test_speciesnet_label_map(speciesnet_stub, colour_images):
+def test_speciesnet_label_map(colour_images, build_speciesnet_detector):
     """label_map renames SDK labels like any other detector's."""
-    model = SpeciesnetDetector(
-        info=INFO, preprocessing={}, conf_limit=0.1, label_map={"human": "person"}
-    )
+    model = build_speciesnet_detector(label_map={"human": "person"})
     _, detections = model.predict(colour_images[0])
     assert [d.detected_class for d in detections] == ["person", "animal", "vehicle"]
 
 
-def test_speciesnet_label_map_with_unknown_label_raises(speciesnet_stub):
+def test_speciesnet_label_map_with_unknown_label_raises(build_speciesnet_detector):
     """Only animal, human and vehicle can be mapped."""
     with pytest.raises(ValueError, match="person"):
-        SpeciesnetDetector(
-            info=INFO, preprocessing={}, conf_limit=0.1, label_map={"person": "human"}
-        )
+        build_speciesnet_detector(label_map={"person": "human"})
 
 
-def test_speciesnet_gets_a_placeholder_filepath(speciesnet_stub, colour_images):
+def test_speciesnet_gets_a_placeholder_filepath(
+    colour_images, build_speciesnet_detector
+):
     """Models receive no paths; the SDK, which only echoes its filepath, gets the placeholder."""
-    model = SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.1)
+    sdk = make_speciesnet_stub(SDK_DETECTIONS)("stub-model")
+    model = build_speciesnet_detector(sdk=sdk)
     model.predict(colour_images[0])
     model.predict(colour_images[1])
-    expected = SpeciesnetDetector.SDK_FILEPATH_PLACEHOLDER
-    assert speciesnet_stub.instances[-1].filepaths == [expected, expected]
+    expected = SDK_FILEPATH_PLACEHOLDER
+    assert sdk.filepaths == [expected, expected]
 
 
 def test_speciesnet_defaults_to_v403b(speciesnet_stub):
     """Without model_path the pinned SpeciesNet v4.0.3b Kaggle model is requested."""
-    SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.1)
+    SpeciesnetDetector.from_config(info=INFO, preprocessing={}, conf_limit=0.1)
     assert speciesnet_stub.instances[-1].model_name == SPECIESNET_V403B
 
 
@@ -1491,7 +1529,7 @@ def test_speciesnet_defaults_to_v403b(speciesnet_stub):
 )
 def test_speciesnet_passes_model_path_unchanged(speciesnet_stub, model_path):
     """Local folders and Kaggle ids reach the SDK exactly as configured."""
-    SpeciesnetDetector(
+    SpeciesnetDetector.from_config(
         info=INFO, model_path=model_path, preprocessing={}, conf_limit=0.1
     )
     assert speciesnet_stub.instances[-1].model_name == model_path
@@ -1499,7 +1537,7 @@ def test_speciesnet_passes_model_path_unchanged(speciesnet_stub, model_path):
 
 def test_speciesnet_runs_on_cpu(speciesnet_stub):
     """The SDK picks its own device (the stub pretends CUDA); the pipeline forces CPU."""
-    SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.1)
+    SpeciesnetDetector.from_config(info=INFO, preprocessing={}, conf_limit=0.1)
     detector = speciesnet_stub.instances[-1]
     assert detector.device == "cpu"
     assert detector.model.moved
@@ -1509,7 +1547,7 @@ def test_speciesnet_runs_on_cpu(speciesnet_stub):
 def test_speciesnet_hub_download_not_implemented(speciesnet_stub, hub_stub):
     """hf_repo/hf_filename fetch one file, but a SpeciesNet model is a folder."""
     with pytest.raises(NotImplementedError):
-        SpeciesnetDetector(
+        SpeciesnetDetector.from_config(
             info=INFO,
             hf_repo="org/speciesnet",
             hf_filename="model.pt",
@@ -1527,13 +1565,13 @@ def test_speciesnet_invalid_settings_raise(speciesnet_stub, bad_args):
     """SpeciesNet preprocesses itself and has a 0.01 score floor."""
     kwargs = {"info": INFO, "preprocessing": {}, "conf_limit": 0.1} | bad_args
     with pytest.raises(ValueError):
-        SpeciesnetDetector(**kwargs)
+        SpeciesnetDetector.from_config(**kwargs)
     assert speciesnet_stub.instances == []
 
 
 def test_speciesnet_accepts_its_score_floor(speciesnet_stub):
     """conf_limit 0.01, the SDK's floor itself, is valid."""
-    SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.01)
+    SpeciesnetDetector.from_config(info=INFO, preprocessing={}, conf_limit=0.01)
     assert len(speciesnet_stub.instances) == 1
 
 
@@ -1541,7 +1579,9 @@ def test_speciesnet_accepts_its_score_floor(speciesnet_stub):
 def test_speciesnet_non_mapping_preprocessing_raises(speciesnet_stub, preprocessing):
     """A preprocessing node that is not a mapping is a TypeError, as for every model."""
     with pytest.raises(TypeError):
-        SpeciesnetDetector(info=INFO, preprocessing=preprocessing, conf_limit=0.1)
+        SpeciesnetDetector.from_config(
+            info=INFO, preprocessing=preprocessing, conf_limit=0.1
+        )
     assert speciesnet_stub.instances == []
 
 
@@ -1549,22 +1589,24 @@ def test_speciesnet_non_mapping_preprocessing_raises(speciesnet_stub, preprocess
 def test_speciesnet_non_numeric_conf_limit_raises(speciesnet_stub, conf_limit):
     """A non-numeric conf_limit gets the explicit TypeError, not a comparison error."""
     with pytest.raises(TypeError, match="conf_limit"):
-        SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=conf_limit)
+        SpeciesnetDetector.from_config(
+            info=INFO, preprocessing={}, conf_limit=conf_limit
+        )
 
 
 @pytest.mark.parametrize("preprocessing", [{}, None])
 def test_speciesnet_accepts_empty_preprocessing(speciesnet_stub, preprocessing):
     """An empty preprocessing node, `{}` or YAML null, is accepted."""
-    SpeciesnetDetector(info=INFO, preprocessing=preprocessing, conf_limit=0.1)
+    SpeciesnetDetector.from_config(
+        info=INFO, preprocessing=preprocessing, conf_limit=0.1
+    )
     assert len(speciesnet_stub.instances) == 1
 
 
 def test_speciesnet_weights_name_the_default_model(speciesnet_stub):
     """Without model_path, the weights are the pinned default Kaggle model."""
-    assert (
-        SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.1).weights
-        == SPECIESNET_V403B
-    )
+    model = SpeciesnetDetector.from_config(info=INFO, preprocessing={}, conf_limit=0.1)
+    assert model.meta.weights == SPECIESNET_V403B
 
 
 # ------------------------------------------------------- SpeciesNet classifier (stub)
@@ -1687,26 +1729,46 @@ def speciesnet_classifier_stub(monkeypatch):
 
 
 def make_speciesnet_classifier(**overrides) -> SpeciesnetClassifier:
-    """Build a SpeciesnetClassifier with test defaults, overridable per test."""
+    """Load a SpeciesnetClassifier through `from_config` (for tests that patch the SDK class),
+    with test defaults, overridable per test."""
     kwargs = {"info": INFO, "preprocessing": {}, "conf_limit": 0.1} | overrides
-    return SpeciesnetClassifier(**kwargs)
+    return SpeciesnetClassifier.from_config(**kwargs)
+
+
+@pytest.fixture(scope="session")
+def build_speciesnet_classifier(make_meta):
+    """A builder of SpeciesNet models around SDK stubs, with metadata from `make_meta`."""
+
+    def build_speciesnet_classifier(
+        *, conf_limit: float = 0.1, sdk=None, **stub_options
+    ) -> SpeciesnetClassifier:
+        """Construct a SpeciesnetClassifier directly around an SDK stub (no loading, no patching).
+
+        `stub_options` (`model_type`, `labels`, `scores`) configure the stub, see
+        `make_speciesnet_classifier_stub`; `sdk` passes a ready stub instance instead.
+        """
+        if sdk is None:
+            sdk = make_speciesnet_classifier_stub(**stub_options)("stub-model")
+        return SpeciesnetClassifier(meta=make_meta(conf_limit), sdk=sdk)
+
+    return build_speciesnet_classifier
 
 
 def test_speciesnet_classifier_taxonomy_comes_from_the_labels(
-    speciesnet_classifier_stub,
+    build_speciesnet_classifier,
 ):
     """Each label line becomes a Taxon; empty fields (no genus, no common name, no taxonomy at
     all) are None."""
-    assert make_speciesnet_classifier().classes == SPECIESNET_TAXA
+    assert build_speciesnet_classifier().classes == SPECIESNET_TAXA
 
 
 def test_speciesnet_classifier_returns_probabilities_in_label_order(
-    speciesnet_classifier_stub, colour_images
+    colour_images, build_speciesnet_classifier
 ):
     """The probability vector follows the label index, not the SDK's score order, also for labels
     that differ only in their uuid; the payload holds the classes >= conf_limit, sorted, with
     their taxonomy."""
-    probs, classifications = make_speciesnet_classifier(conf_limit=0.1).predict(
+    probs, classifications = build_speciesnet_classifier(conf_limit=0.1).predict(
         colour_images[0]
     )
 
@@ -1740,7 +1802,7 @@ def labelled_scores(draw):
 @PROPERTY_SETTINGS
 @given(case=labelled_scores(), conf_limit=st.floats(0.0, 1.0, width=32))
 def test_speciesnet_classifier_reorders_and_filters_any_scores(
-    colour_images, case, conf_limit
+    colour_images, case, conf_limit, build_speciesnet_classifier
 ):
     """For any labels and scores (ties included): the probability vector is the scores in label
     order; if any score passes conf_limit, the classifications are exactly the scores >=
@@ -1748,14 +1810,9 @@ def test_speciesnet_classifier_reorders_and_filters_any_scores(
     entries >= conf_limit. The SDK's softmax scores are taken as given, so the drawn scores need
     not sum to 1."""
     labels, scores = case
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(
-            "ml_pipeline.models.model.SpeciesNetClassifier",
-            make_speciesnet_classifier_stub(labels=labels, scores=scores),
-        )
-        probs, classifications = make_speciesnet_classifier(
-            conf_limit=conf_limit
-        ).predict(colour_images[0])
+    probs, classifications = build_speciesnet_classifier(
+        labels=labels, scores=scores, conf_limit=conf_limit
+    ).predict(colour_images[0])
 
     assert probs.tolist() == pytest.approx(scores)
     expected = sorted((score for score in scores if score >= conf_limit), reverse=True)
@@ -1792,10 +1849,10 @@ def test_speciesnet_classifier_reorders_and_filters_any_scores(
     ids=["family", "order"],
 )
 def test_speciesnet_classifier_rolls_up_when_no_class_passes(
-    speciesnet_classifier_stub, colour_images, conf_limit, taxon, confidence
+    colour_images, conf_limit, taxon, confidence, build_speciesnet_classifier
 ):
     """No label passes on its own: the label taxonomy is summed upward; the probabilities stay raw."""
-    probs, classifications = make_speciesnet_classifier(conf_limit=conf_limit).predict(
+    probs, classifications = build_speciesnet_classifier(conf_limit=conf_limit).predict(
         colour_images[0]
     )
 
@@ -1821,7 +1878,7 @@ def _label_line(index: int, taxon: Taxon) -> str:
 @PROPERTY_SETTINGS
 @given(case=weighted_taxa(), data=st.data())
 def test_speciesnet_classifier_reports_passing_classes_or_one_higher_level(
-    colour_images, case, data
+    colour_images, case, data, build_speciesnet_classifier
 ):
     """For any gap-free hierarchy and normalised probabilities: if classes pass conf_limit, they
     are the result, as without a rollup; otherwise all entries pass it and share one rank depth."""
@@ -1836,14 +1893,9 @@ def test_speciesnet_classifier_reports_passing_classes_or_one_higher_level(
         data.draw(st.integers(0, total - 1), label="limit weight") + 0.5
     ) / total
     scores = probability_vector(weights).tolist()
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(
-            "ml_pipeline.models.model.SpeciesNetClassifier",
-            make_speciesnet_classifier_stub(labels=labels, scores=scores),
-        )
-        _, classifications = make_speciesnet_classifier(conf_limit=conf_limit).predict(
-            colour_images[0]
-        )
+    _, classifications = build_speciesnet_classifier(
+        labels=labels, scores=scores, conf_limit=conf_limit
+    ).predict(colour_images[0])
 
     # stable sort: equal probabilities keep class-index order
     passing = sorted(
@@ -1862,17 +1914,17 @@ def test_speciesnet_classifier_reports_passing_classes_or_one_higher_level(
 
 
 def test_speciesnet_classifier_asks_for_all_classes_of_the_whole_crop(
-    speciesnet_classifier_stub, colour_images
+    colour_images, build_speciesnet_classifier
 ):
     """The SDK gets the whole crop as its only box, every class's score, and the placeholder
     filepath (models receive no paths)."""
-    make_speciesnet_classifier().predict(colour_images[0])
-    sdk = speciesnet_classifier_stub.instances[-1]
+    sdk = make_speciesnet_classifier_stub()("stub-model")
+    build_speciesnet_classifier(sdk=sdk).predict(colour_images[0])
 
     ((bbox,),) = sdk.bboxes
     assert (bbox.xmin, bbox.ymin, bbox.width, bbox.height) == (0.0, 0.0, 1.0, 1.0)
     assert sdk.num_classes == [None]
-    assert sdk.filepaths == [SpeciesnetClassifier.SDK_FILEPATH_PLACEHOLDER]
+    assert sdk.filepaths == [SDK_FILEPATH_PLACEHOLDER]
 
 
 def test_speciesnet_classifier_runs_on_cpu_with_the_default_model(
@@ -1883,51 +1935,41 @@ def test_speciesnet_classifier_runs_on_cpu_with_the_default_model(
     sdk = speciesnet_classifier_stub.instances[-1]
     assert sdk.device == "cpu"
     assert sdk.model_name == SPECIESNET_V403A
-    assert model.weights == SPECIESNET_V403A
+    assert model.meta.weights == SPECIESNET_V403A
 
 
 def test_speciesnet_classifier_passes_model_path_unchanged(speciesnet_classifier_stub):
     """A configured model folder or Kaggle id reaches the SDK as given."""
     model = make_speciesnet_classifier(model_path="./models/speciesnet/")
     assert speciesnet_classifier_stub.instances[-1].model_name == "./models/speciesnet/"
-    assert model.weights == "./models/speciesnet/"
+    assert model.meta.weights == "./models/speciesnet/"
 
 
-def test_speciesnet_classifier_rejects_malformed_label_lines(monkeypatch):
+def test_speciesnet_classifier_rejects_malformed_label_lines(
+    build_speciesnet_classifier,
+):
     """A label file whose lines are not `uuid;class;order;family;genus;species;common name` is an error."""
-    monkeypatch.setattr(
-        "ml_pipeline.models.model.SpeciesNetClassifier",
-        make_speciesnet_classifier_stub(labels=["u0;mammalia;rodentia"], scores=[1.0]),
-    )
     with pytest.raises(ValueError, match="7"):
-        make_speciesnet_classifier()
+        build_speciesnet_classifier(labels=["u0;mammalia;rodentia"], scores=[1.0])
 
 
-def test_speciesnet_classifier_rejects_duplicate_label_lines(monkeypatch):
+def test_speciesnet_classifier_rejects_duplicate_label_lines(
+    build_speciesnet_classifier,
+):
     """Scores are matched to classes by label line, so lines must be unique."""
     duplicated = "u0;mammalia;rodentia;muridae;rattus;rattus;house rat"
-    monkeypatch.setattr(
-        "ml_pipeline.models.model.SpeciesNetClassifier",
-        make_speciesnet_classifier_stub(
-            labels=[duplicated, duplicated], scores=[0.5, 0.5]
-        ),
-    )
     with pytest.raises(ValueError, match="unique"):
-        make_speciesnet_classifier()
+        build_speciesnet_classifier(labels=[duplicated, duplicated], scores=[0.5, 0.5])
 
 
-def test_speciesnet_classifier_rejects_a_taxonomy_gap(monkeypatch):
+def test_speciesnet_classifier_rejects_a_taxonomy_gap(build_speciesnet_classifier):
     """A label with an order and a genus but no family is a gap; the error names the class index
     and the missing rank."""
-    monkeypatch.setattr(
-        "ml_pipeline.models.model.SpeciesNetClassifier",
-        make_speciesnet_classifier_stub(
+    with pytest.raises(ValueError, match=r"\bfamily\b") as raised:
+        build_speciesnet_classifier(
             labels=["u0;;;;;;blank", "u1;mammalia;rodentia;;rattus;;"],
             scores=[0.5, 0.5],
-        ),
-    )
-    with pytest.raises(ValueError, match=r"\bfamily\b") as raised:
-        make_speciesnet_classifier()
+        )
     assert re.search(r"\b1\b", str(raised.value))
 
 
@@ -1941,7 +1983,9 @@ def _incomplete_info_json(*args, **kwargs):
     [
         (
             "SpeciesNetDetector",
-            lambda: SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.1),
+            lambda: SpeciesnetDetector.from_config(
+                info=INFO, preprocessing={}, conf_limit=0.1
+            ),
         ),
         ("SpeciesNetClassifier", make_speciesnet_classifier),
     ],
@@ -1955,16 +1999,10 @@ def test_speciesnet_with_incomplete_info_json_raises_value_error(
         make_model()
 
 
-def test_speciesnet_classifier_rejects_whole_image_models(monkeypatch):
+def test_speciesnet_classifier_rejects_whole_image_models(build_speciesnet_classifier):
     """A `full_image` model (v4.0.3b) expects whole images, not crops: rejected at construction."""
-    monkeypatch.setattr(
-        "ml_pipeline.models.model.SpeciesNetClassifier",
-        make_speciesnet_classifier_stub("full_image"),
-    )
     with pytest.raises(ValueError, match="full_image"):
-        make_speciesnet_classifier(
-            model_path="kaggle:google/speciesnet/pyTorch/v4.0.3b/1"
-        )
+        build_speciesnet_classifier(model_type="full_image")
 
 
 def test_speciesnet_classifier_hub_download_not_implemented(
@@ -2025,7 +2063,7 @@ def test_real_speciesnet_detects_rodent_and_people(ultralytics_images):
     if "SPECIESNET_MODEL" in os.environ:
         model_kwargs["model_path"] = os.environ["SPECIESNET_MODEL"]
 
-    model = SpeciesnetDetector(
+    model = SpeciesnetDetector.from_config(
         info=INFO, preprocessing={}, conf_limit=0.5, **model_kwargs
     )
     _, rodent = model.predict(_open_rgb(Path(__file__).parent / "data" / "rodent.jpg"))

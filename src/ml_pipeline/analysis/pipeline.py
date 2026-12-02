@@ -7,16 +7,17 @@ from PIL import Image
 
 from ml_pipeline.analysis.images import crop, load_image
 from ml_pipeline.analysis.schemas import AnalyzeResponse, ImageResult
+from ml_pipeline.core.classifier import Classifier
+from ml_pipeline.core.detector import Detector
 from ml_pipeline.core.types import CLASSIFIED_LABEL, Detection
-from ml_pipeline.models.model import ClassifierBase, DetectorBase
 
 logger = logging.getLogger(__name__)
 
 
 def analyze_images(
     image_paths: list[str],
-    detector: DetectorBase,
-    classifier: ClassifierBase,
+    detector: Detector,
+    classifier: Classifier,
     watch_folder: Path,
 ) -> AnalyzeResponse:
     """Analyse each image: detect objects, then classify the species of every animal.
@@ -43,8 +44,8 @@ def analyze_images(
         results.append(
             ImageResult(
                 image_path=image_path,
-                detection_model=detector.info,
-                classification_model=classifier.info,
+                detection_model=detector.meta.info,
+                classification_model=classifier.meta.info,
                 detections=_detect_and_classify(image, detector, classifier),
             )
         )
@@ -52,7 +53,7 @@ def analyze_images(
 
 
 def _detect_and_classify(
-    image: Image.Image, detector: DetectorBase, classifier: ClassifierBase
+    image: Image.Image, detector: Detector, classifier: Classifier
 ) -> list[Detection]:
     """Detect objects in a loaded image and classify the crop of each animal detection."""
     _, detections = detector.predict(image)

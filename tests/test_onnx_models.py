@@ -249,8 +249,8 @@ def test_onnx_classifier_loads_manifest_graph_and_card_from_pinned_hub_snapshot(
         }
     )
 
-    assert model.info.name == "tiny-classifier"
-    assert model.info.version == "1.2"
+    assert model.meta.info.name == "tiny-classifier"
+    assert model.meta.info.version == "1.2"
     _, classifications = model.predict(striped_image)
     assert [classification.species for classification in classifications] == [
         "musculus"

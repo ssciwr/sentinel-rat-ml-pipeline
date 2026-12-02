@@ -5,8 +5,30 @@ from pathlib import Path
 import pytest
 from hypothesis import strategies as st
 
+from ml_pipeline.core.types import ModelInfo, ModelMeta
 from ml_pipeline.session.session import ConfigSource, Session
 from tests.service_support import write_service_configs, write_two_colour_image
+
+
+@pytest.fixture(scope="session")
+def make_meta():
+    """Factory of test model metadata; session scoped as it is stateless, so `@given` tests may use it."""
+
+    def _make_meta(
+        conf_limit: float = 0.1,
+        *,
+        weights: str = "test-weights",
+        card: str = "test card",
+    ) -> ModelMeta:
+        """Metadata of a test model, with the given confidence limit."""
+        return ModelMeta(
+            info=ModelInfo(name="tiny-model", version="0", description="test model"),
+            conf_limit=conf_limit,
+            weights=weights,
+            card=card,
+        )
+
+    return _make_meta
 
 
 @pytest.fixture(scope="session")

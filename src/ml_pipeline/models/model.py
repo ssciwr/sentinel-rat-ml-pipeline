@@ -2,25 +2,26 @@
 
 Every model follows one contract:
 
-- it is built from keyword arguments or, equivalently, from a config mapping with the same keys
-  plus a `type` key naming the model class (`build_model`; `read_config` reads such a mapping
-  from a YAML file, `load_model` does both);
-- `info` (name, version, description) names the model in API responses;
+- each backend class is a `core.Detector` or `core.Classifier` built from loaded artifacts by its
+  keyword-only constructor; its `from_config` classmethod validates a config's keys, loads the
+  artifacts and calls it. `build_model` does this for a config mapping with a `type` key naming
+  the class (`read_config` reads such a mapping from a YAML file, `load_model` does both);
+- `meta` (`ModelMeta`: info, confidence limit, weights, card) names the model in API responses;
 - model artifacts come from a local path or the Hugging Face Hub. ONNX uses a bundle with a
   versioned serving manifest; the other backends use their existing weights and config;
-- preprocessing uses the model's torchvision v2 transforms or the backend's built-in transforms;
-- `predict(image)` takes one RGB PIL image (loading files is the caller's job), preprocesses it,
-  runs the model and returns `(probabilities, payload)`: detectors return box scores and labelled
-  `Detection`s, classifiers return the full probability vector and `Classification`s (of the
-  classes that reach the confidence limit or, if none does, of higher taxa, see `core.rollup`).
+- each backend preprocesses inside its raw hook with the model's torchvision v2 transforms or its
+  own built-in transforms;
+- `predict(image)` takes one RGB PIL image (loading files is the caller's job) and returns
+  `(probabilities, payload)`: detectors return box scores and labelled `Detection`s,
+  classifiers return the full probability vector and `Classification`s (of the classes that
+  reach the confidence limit or, if none does, of higher taxa, see `core.rollup`).
 
 There is no batching: every call processes one image. All inference runs on CPU.
 """
 
-from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 import torch
 import yaml
@@ -33,19 +34,17 @@ from ultralytics import YOLO
 from ultralytics.utils.downloads import GITHUB_ASSETS_NAMES
 
 from ml_pipeline.core import hub
+from ml_pipeline.core.classifier import Classifier
+from ml_pipeline.core.detector import Detector
 from ml_pipeline.core.rollup import TaxonomyRollup
-from ml_pipeline.core.types import (
-    BoundingBox,
-    Classification,
-    Detection,
-    ModelInfo,
-    Taxon,
-)
+from ml_pipeline.core.types import ModelInfo, ModelMeta, Taxon
 
 # Type checkers need the runner type without importing the native runtime at startup.
 if TYPE_CHECKING:
     from ml_pipeline.models.onnx_bundle import OnnxBundle
     from ml_pipeline.models.onnx_runtime import OnnxRunner
+
+DEVICE = "cpu"  # all inference runs on CPU: the inference server has no GPU
 
 # ------------------------------------------------------------------ module helpers
 
@@ -256,34 +255,126 @@ def _outside_unit_interval(values: torch.Tensor) -> torch.Tensor:
     return ~((values >= 0) & (values <= 1))
 
 
-# --------------------------------------------------------------------- base classes
+def _make_meta(
+    info: Any,
+    conf_limit: Any,
+    model_path: str | Path | None,
+    hf_repo: str | None,
+    hf_filename: str | None,
+    hf_revision: str | None,
+) -> ModelMeta:
+    """Validate `info` and `conf_limit` and describe the weights source, with a default card."""
+    validated_info = _validated_info(info)
+    _validate_conf_limit(conf_limit)
+    weights = _describe_weights(model_path, hf_repo, hf_filename, hf_revision)
+    return ModelMeta(
+        info=validated_info,
+        conf_limit=conf_limit,
+        weights=weights,
+        card=_default_card(validated_info, weights),
+    )
 
 
-class ModelBase[T](ABC):
-    """Common construction and `predict` flow of all models.
-
-    Subclasses implement `_load_model` (backend loading) and `_infer` (one preprocessed image to
-    its result). Subclasses with extra arguments validate them before calling `super().__init__`,
-    so configuration errors surface before any download.
-
-    Args:
-        info: Name, version and description of the model (a `ModelInfo` or its mapping).
-        preprocessing: torchvision v2 transforms, see `build_transform`. Required; may be empty.
-        conf_limit: Minimum confidence in [0, 1] of returned boxes / classifications.
-        model_path: Local weights or backend identifier.
-        hf_repo: Hugging Face Hub repository with the weights (instead of `model_path`).
-        hf_filename: File in `hf_repo`.
-        hf_revision: Optional revision of `hf_repo`.
+def _validated_classes(classes: Any) -> list[Taxon]:
+    """Validate a `classes` config node: a non-empty list of taxonomy entries.
 
     Raises:
-        TypeError: An argument has the wrong type.
-        ValueError: An argument has an invalid value (including an invalid `info`).
+        TypeError: `classes` is not a list.
+        ValueError: `classes` is empty or an entry is invalid.
+    """
+    if isinstance(classes, (str, Mapping)) or not isinstance(classes, Sequence):
+        raise TypeError(f"classes must be a list of taxonomy entries, got {classes!r}")
+    if len(classes) == 0:
+        raise ValueError("classes must have one taxonomy entry per model output")
+    taxa = [Taxon.model_validate(entry) for entry in classes]
+    # Building the rollup (and discarding it) rejects taxonomy gaps before any weights are loaded
+    # or downloaded; phase 4 moves this check to config parsing.
+    TaxonomyRollup(taxa)
+    return taxa
+
+
+# --------------------------------------------------------------------------- YOLO
+
+
+def _load_yolo(weights: str | Path, task: str, model_class: type) -> YOLO:
+    """Load a YOLO model; known asset names (e.g. `yolo26n.pt`) are downloaded by ultralytics.
+
+    If the file does not exist and its basename is an asset name, ultralytics downloads the
+    pretrained weights to that path, so a mistyped `models/custom/yolo26n.pt` gets the stock
+    weights: that is ultralytics' own behaviour.
+
+    Raises:
+        FileNotFoundError: The path does not exist and is no ultralytics asset name.
+        ValueError: The weights are for another task (e.g. classifier weights for a detector).
+    """
+    path = Path(weights)
+    # Without this check ultralytics would query the GitHub API (30 s timeout) before failing.
+    if not path.exists() and path.name not in GITHUB_ASSETS_NAMES:
+        raise FileNotFoundError(f"YOLO weights not found: {weights}")
+    model = YOLO(str(weights), task=task)
+    # ultralytics takes the task from the checkpoint, ignoring `task=`; a mismatch would only
+    # fail later, on every predict call
+    if model.task != task:
+        raise ValueError(
+            f"{weights} is a YOLO '{model.task}' model; {model_class.__name__} needs '{task}'"
+        )
+    return model
+
+
+def _run_yolo(
+    model: YOLO, transform: v2.Transform, image: Image.Image, **predict_kwargs
+) -> Any:
+    """Preprocess one image and run ultralytics on it (it letterboxes and normalises itself).
+
+    Raises:
+        TypeError: The configured preprocessing did not keep a PIL image.
+    """
+    preprocessed = transform(image)
+    if not isinstance(preprocessed, Image.Image):
+        raise TypeError(
+            f"YOLO models need PIL images; preprocessing produced {type(preprocessed).__name__} "
+            "(remove tensor-producing transforms such as pil_to_tensor)"
+        )
+    return model.predict(
+        source=preprocessed, device=DEVICE, verbose=False, **predict_kwargs
+    )[0]
+
+
+class YoloDetector(Detector):
+    """Ultralytics YOLO detector. All boxes are kept and labelled with the model's class names.
+
+    Boxes are relative to the preprocessed image, so they match the original image only if
+    preprocessing does not crop, pad or flip. Ultralytics keeps at most 300 boxes per image
+    (`max_det` default) and drops boxes whose score equals `conf_limit` exactly (it filters
+    with `>`). Build it from a config with `from_config`.
+
+    Args:
+        meta: The model's metadata.
+        model: The loaded YOLO detection model.
+        transform: The configured preprocessing; it must keep a PIL image.
+        label_map: Renaming of the model's class names, see `Detector`.
     """
 
-    DEVICE = "cpu"  # all inference runs on CPU: the inference server has no GPU
+    TASK = "detect"
 
     def __init__(
         self,
+        *,
+        meta: ModelMeta,
+        model: YOLO,
+        transform: v2.Transform,
+        label_map: Mapping[str, str],
+    ):
+        # labels come from the weights, so the label_map check can only run once they are loaded
+        super().__init__(
+            meta=meta, labels=tuple(model.names.values()), label_map=label_map
+        )
+        self.model = model
+        self.transform = transform
+
+    @classmethod
+    def from_config(
+        cls,
         *,
         info: ModelInfo | Mapping[str, Any],
         preprocessing: Mapping[str, Mapping[str, Any]] | None,
@@ -292,290 +383,144 @@ class ModelBase[T](ABC):
         hf_repo: str | None = None,
         hf_filename: str | None = None,
         hf_revision: str | None = None,
-    ):
-        self.info = _validated_info(info)
-        _validate_conf_limit(conf_limit)
-        self.conf_limit = conf_limit
+        label_map: Mapping[str, str] | None = None,
+    ) -> Self:
+        """Build the detector from config keys, loading its weights.
+
+        `model_path` may be an ultralytics asset name such as `yolo26n.pt` (see `_load_yolo`).
+
+        Args:
+            info: Name, version and description of the model (a `ModelInfo` or its mapping).
+            preprocessing: torchvision v2 transforms, see `build_transform`; may be empty.
+            conf_limit: Minimum confidence in [0, 1] of returned boxes.
+            model_path: Local weights or ultralytics asset name.
+            hf_repo: Hugging Face Hub repository with the weights (instead of `model_path`).
+            hf_filename: File in `hf_repo`.
+            hf_revision: Optional revision of `hf_repo`.
+            label_map: Optional renaming of the model's class names.
+
+        Returns:
+            The detector.
+
+        Raises:
+            TypeError: An argument has the wrong type.
+            ValueError: An argument is invalid, the weights are for another task, or `label_map`
+                has keys that are no class names of the model.
+            FileNotFoundError: The weights do not exist and are no ultralytics asset name.
+        """
+        validated_label_map = _validated_label_map(label_map)
+        meta = _make_meta(
+            info, conf_limit, model_path, hf_repo, hf_filename, hf_revision
+        )
         # Build the transform before resolving weights: a config typo fails before a download.
-        self.transform = build_transform(preprocessing)
+        transform = build_transform(preprocessing)
         weights = resolve_weights(model_path, hf_repo, hf_filename, hf_revision)
-        self.weights = _describe_weights(model_path, hf_repo, hf_filename, hf_revision)
-        self.card = _default_card(self.info, self.weights)
-        self.model = self._load_model(weights)
+        return cls(
+            meta=meta,
+            model=_load_yolo(weights, cls.TASK, cls),
+            transform=transform,
+            label_map=validated_label_map,
+        )
 
-    def predict(self, image: Image.Image) -> tuple[torch.Tensor, list[T]]:
-        """Run the model on one image.
-
-        Args:
-            image: An RGB PIL image.
-
-        Returns:
-            `(probabilities, payload)` with CPU tensors. Detectors: 1-D tensor of the kept box
-            scores and the `Detection` list in the same (descending) order. Classifiers: the full
-            probability vector and the `Classification` list, descending, of the classes with
-            probability >= `conf_limit` or, if there are none, of the higher taxa whose summed
-            probability reaches it (see `TaxonomyRollup`).
-
-        Raises:
-            TypeError: `image` is not a PIL image, or the preprocessing produced inputs the
-                backend cannot take.
-            ValueError: `image` is not RGB, or the model's output breaks its contract.
-        """
-        if not isinstance(image, Image.Image):
-            raise TypeError(f"predict takes one PIL image, got {type(image).__name__}")
-        if image.mode != "RGB":
-            raise ValueError(f"predict takes RGB images, got mode {image.mode!r}")
-        return self._infer(self._preprocess(image))
-
-    def _preprocess(self, image: Image.Image) -> Any:
-        """Apply the configured transforms to the image."""
-        return self.transform(image)
-
-    @abstractmethod
-    def _load_model(self, weights: str | Path) -> Any:
-        """Load the backend model from the resolved weights location."""
-
-    @abstractmethod
-    def _infer(self, preprocessed: Any) -> tuple[torch.Tensor, list[T]]:
-        """Run the model on one preprocessed image; return its (CPU tensor, payload) pair."""
-
-
-class DetectorBase(ModelBase[Detection]):
-    """Detectors: `predict` returns box scores and labelled, not yet classified `Detection`s.
-
-    Args:
-        label_map: Optional renaming of model labels (e.g. `{"cat": "animal"}`); its keys must be
-            labels the model can emit. Unmapped labels are returned verbatim.
-        **kwargs: See `ModelBase`.
-
-    Raises:
-        TypeError: `label_map` is not a mapping of strings to strings.
-        ValueError: `label_map` has empty strings or keys the loaded model does not emit.
-    """
-
-    def __init__(self, *, label_map: Mapping[str, str] | None = None, **kwargs):
-        self.label_map = _validated_label_map(label_map)
-        super().__init__(**kwargs)
-        # Checked after loading, because YOLO's label set comes from the weights.
-        unknown = sorted(set(self.label_map) - set(self.labels))
-        if unknown:
-            raise ValueError(
-                f"label_map keys {unknown} are not labels of this model, which emits {list(self.labels)}"
-            )
-
-    @property
-    @abstractmethod
-    def labels(self) -> tuple[str, ...]:
-        """The labels the loaded model can emit (before `label_map`)."""
-
-    @property
-    def output_labels(self) -> list[str]:
-        """The labels `predict` can return, i.e. `labels` with `label_map` applied."""
-        # dict.fromkeys drops duplicates (label_map may merge labels) and keeps the order
-        return list(dict.fromkeys(self._output_label(label) for label in self.labels))
-
-    def _make_detections(
-        self, xyxy: torch.Tensor, scores: torch.Tensor, labels: Sequence[str]
-    ) -> tuple[torch.Tensor, list[Detection]]:
-        """Keep boxes with score >= conf_limit, sort them by descending score and label them.
-
-        Args:
-            xyxy: `[K, 4]` relative box corners on CPU.
-            scores: `[K]` box scores on CPU.
-            labels: K model labels, before `label_map`.
-
-        Returns:
-            The kept scores and their `Detection`s (empty `classifications`), in the same order.
-        """
-        kept = torch.nonzero(scores >= self.conf_limit).flatten()
-        # stable sort: equal scores keep the backend's order, so results are deterministic
-        kept = kept[torch.argsort(scores[kept], descending=True, stable=True)]
-        detections = [
-            Detection(
-                detected_class=self._output_label(labels[index]),
-                confidence=float(scores[index]),
-                bbox=BoundingBox(x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max),
-            )
-            for index, (x_min, y_min, x_max, y_max) in zip(
-                kept.tolist(), xyxy[kept].tolist()
-            )
-        ]
-        # indexing copies, so callers get an ordinary tensor even if the backend computed in inference mode
-        return scores[kept], detections
-
-    def _output_label(self, label: str) -> str:
-        """Apply `label_map` to one model label."""
-        if label in self.label_map:
-            return self.label_map[label]
-        else:
-            return label
-
-
-class ClassifierBase(ModelBase[Classification]):
-    """Classifiers: `predict` returns probability vectors and taxonomy-carrying classifications.
-
-    If no single class reaches `conf_limit`, the classifications are the higher taxa whose summed
-    probability does (see `TaxonomyRollup`); the probability vector is not changed by this.
-
-    `classes` holds one `Taxon` per model output index. Subclasses set it with `_set_classes`:
-    from their config before loading (YOLO, ONNX), or from the loaded model (SpeciesNet, whose
-    label file carries the taxonomy). See `ModelBase` for the arguments.
-    """
-
-    classes: list[Taxon]
-
-    def _set_classes(self, classes: Sequence[Mapping[str, Any] | Taxon]) -> None:
-        """Validate and store the taxonomy of each model output index.
-
-        Raises:
-            TypeError: `classes` is not a list.
-            ValueError: `classes` is empty, or a taxonomy entry is invalid or has a gap (an
-                unknown rank between two known ranks).
-        """
-        if isinstance(classes, (str, Mapping)) or not isinstance(classes, Sequence):
-            raise TypeError(
-                f"classes must be a list of taxonomy entries, got {classes!r}"
-            )
-        if len(classes) == 0:
-            raise ValueError("classes must have one taxonomy entry per model output")
-        self.classes = [Taxon.model_validate(entry) for entry in classes]
-        self._taxon_fields = [taxon.model_dump() for taxon in self.classes]
-        self._rollup = TaxonomyRollup(self.classes)
-
-    def _make_classifications(
-        self, probabilities: torch.Tensor
-    ) -> list[Classification]:
-        """Turn one `[C]` probability vector into classifications >= conf_limit, descending: the
-        classes that reach it or, only if none does, the rolled-up higher taxa."""
-        kept = torch.nonzero(probabilities >= self.conf_limit).flatten()
-        if len(kept) == 0:
-            return [
-                Classification(**taxon.model_dump(), confidence=confidence)
-                for taxon, confidence in self._rollup.apply(
-                    probabilities, self.conf_limit
-                )
-            ]
-        else:
-            # stable sort: equal probabilities keep class-index order, so results are deterministic
-            kept = kept[
-                torch.argsort(probabilities[kept], descending=True, stable=True)
-            ]
-            return [
-                Classification(**self._taxon_fields[index], confidence=confidence)
-                for index, confidence in zip(
-                    kept.tolist(), probabilities[kept].tolist()
-                )
-            ]
-
-
-# --------------------------------------------------------------------------- YOLO
-
-
-class _UltralyticsMixin:
-    """Shared loading and calling of ultralytics YOLO models (`task` set by the subclass)."""
-
-    task: str
-
-    def _load_model(self, weights: str | Path) -> YOLO:
-        """Load a YOLO model; known asset names (e.g. `yolo26n.pt`) are downloaded by ultralytics.
-
-        If the file does not exist and its basename is an asset name, ultralytics downloads the
-        pretrained weights to that path, so a mistyped `models/custom/yolo26n.pt` gets the stock
-        weights: that is ultralytics' own behaviour.
-
-        Raises:
-            FileNotFoundError: The path does not exist and is no ultralytics asset name.
-            ValueError: The weights are for another task (e.g. classifier weights for a detector).
-        """
-        path = Path(weights)
-        # Without this check ultralytics would query the GitHub API (30 s timeout) before failing.
-        if not path.exists() and path.name not in GITHUB_ASSETS_NAMES:
-            raise FileNotFoundError(f"YOLO weights not found: {weights}")
-        model = YOLO(str(weights), task=self.task)
-        # ultralytics takes the task from the checkpoint, ignoring `task=`; a mismatch would only
-        # fail later, on every predict call
-        if model.task != self.task:
-            raise ValueError(
-                f"{weights} is a YOLO '{model.task}' model; {type(self).__name__} needs '{self.task}'"
-            )
-        return model
-
-    def _run_yolo(self, preprocessed: Any, **predict_kwargs) -> Any:
-        """Run ultralytics on one PIL image (it letterboxes and normalises itself); return its result.
-
-        Raises:
-            TypeError: The configured preprocessing did not keep a PIL image.
-        """
-        if not isinstance(preprocessed, Image.Image):
-            raise TypeError(
-                f"YOLO models need PIL images; preprocessing produced {type(preprocessed).__name__} "
-                "(remove tensor-producing transforms such as pil_to_tensor)"
-            )
-        return self.model.predict(
-            source=preprocessed,
-            device=self.DEVICE,
-            verbose=False,
-            **predict_kwargs,
-        )[0]
-
-
-class YoloDetector(_UltralyticsMixin, DetectorBase):
-    """Ultralytics YOLO detector. All boxes are kept and labelled with the model's class names.
-
-    Boxes are relative to the preprocessed image, so they match the original image only if
-    preprocessing does not crop, pad or flip. `model_path` may be an ultralytics asset name such
-    as `yolo26n.pt` (see `_UltralyticsMixin._load_model`). Ultralytics keeps at most 300 boxes
-    per image (`max_det` default) and drops boxes whose score equals `conf_limit` exactly (it
-    filters with `>`). See `DetectorBase` / `ModelBase` for the arguments.
-    """
-
-    task = "detect"
-
-    @property
-    def labels(self) -> tuple[str, ...]:
-        """The class names stored in the YOLO weights."""
-        return tuple(self.model.names.values())
-
-    def _infer(self, preprocessed: Any) -> tuple[torch.Tensor, list[Detection]]:
-        """Detect and label boxes in one PIL image."""
-        boxes = self._run_yolo(preprocessed, conf=self.conf_limit).boxes
+    def _raw_boxes(
+        self, image: Image.Image
+    ) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
+        """Detect boxes in one PIL image."""
+        boxes = _run_yolo(
+            self.model, self.transform, image, conf=self.meta.conf_limit
+        ).boxes
         labels = [
             self.model.names[int(class_index)] for class_index in boxes.cls.tolist()
         ]
-        return self._make_detections(boxes.xyxyn.cpu(), boxes.conf.cpu(), labels)
+        return boxes.xyxyn.cpu(), boxes.conf.cpu(), labels
 
 
-class YoloClassifier(_UltralyticsMixin, ClassifierBase):
-    """Ultralytics YOLO classifier.
-
-    `model_path` may be an ultralytics asset name such as `yolo26n-cls.pt` (see
-    `_UltralyticsMixin._load_model`).
+class YoloClassifier(Classifier):
+    """Ultralytics YOLO classifier. Build it from a config with `from_config`.
 
     Args:
-        classes: One taxonomy mapping (fields of `Taxon`) per model output index, in order.
-        **kwargs: See `ModelBase`.
+        meta: The model's metadata.
+        model: The loaded YOLO classification model.
+        transform: The configured preprocessing; it must keep a PIL image.
+        classes: One taxon per model output index, in order.
 
     Raises:
-        TypeError: `classes` is not a list.
-        ValueError: `classes` is empty, has an invalid entry or a taxonomy gap, or its length
-            differs from the model's number of classes.
+        ValueError: See `Classifier`, or the number of classes differs from the model's.
     """
 
-    task = "classify"
+    TASK = "classify"
 
-    def __init__(self, *, classes: Sequence[Mapping[str, Any]], **kwargs):
-        self._set_classes(classes)
-        super().__init__(**kwargs)
-        if len(self.classes) != len(self.model.names):
+    def __init__(
+        self,
+        *,
+        meta: ModelMeta,
+        model: YOLO,
+        transform: v2.Transform,
+        classes: Sequence[Taxon],
+    ):
+        super().__init__(meta=meta, classes=classes)
+        if len(self.classes) != len(model.names):
             raise ValueError(
-                f"{len(self.classes)} taxonomy entries for a model with {len(self.model.names)} classes"
+                f"{len(self.classes)} taxonomy entries for a model with {len(model.names)} classes"
             )
+        self.model = model
+        self.transform = transform
 
-    def _infer(self, preprocessed: Any) -> tuple[torch.Tensor, list[Classification]]:
+    @classmethod
+    def from_config(
+        cls,
+        *,
+        info: ModelInfo | Mapping[str, Any],
+        preprocessing: Mapping[str, Mapping[str, Any]] | None,
+        conf_limit: float,
+        classes: Sequence[Mapping[str, Any]],
+        model_path: str | Path | None = None,
+        hf_repo: str | None = None,
+        hf_filename: str | None = None,
+        hf_revision: str | None = None,
+    ) -> Self:
+        """Build the classifier from config keys, loading its weights.
+
+        `model_path` may be an ultralytics asset name such as `yolo26n-cls.pt`.
+
+        Args:
+            info: Name, version and description of the model (a `ModelInfo` or its mapping).
+            preprocessing: torchvision v2 transforms, see `build_transform`; may be empty.
+            conf_limit: Minimum confidence in [0, 1] of returned classifications.
+            classes: One taxonomy mapping (fields of `Taxon`) per model output index, in order.
+            model_path: Local weights or ultralytics asset name.
+            hf_repo: Hugging Face Hub repository with the weights (instead of `model_path`).
+            hf_filename: File in `hf_repo`.
+            hf_revision: Optional revision of `hf_repo`.
+
+        Returns:
+            The classifier.
+
+        Raises:
+            TypeError: `classes` is not a list, or another argument has the wrong type.
+            ValueError: An argument is invalid, `classes` has an invalid entry or a taxonomy
+                gap, the weights are for another task, or the number of classes differs from the
+                model's.
+            FileNotFoundError: The weights do not exist and are no ultralytics asset name.
+        """
+        validated_classes = _validated_classes(classes)
+        meta = _make_meta(
+            info, conf_limit, model_path, hf_repo, hf_filename, hf_revision
+        )
+        transform = build_transform(preprocessing)
+        weights = resolve_weights(model_path, hf_repo, hf_filename, hf_revision)
+        return cls(
+            meta=meta,
+            model=_load_yolo(weights, cls.TASK, cls),
+            transform=transform,
+            classes=validated_classes,
+        )
+
+    def _probabilities(self, image: Image.Image) -> torch.Tensor:
         """Classify one PIL image."""
         # clone: ultralytics computes under inference mode; callers get an ordinary tensor
-        probabilities = self._run_yolo(preprocessed).probs.data.cpu().float().clone()
-        return probabilities, self._make_classifications(probabilities)
+        result = _run_yolo(self.model, self.transform, image)
+        return result.probs.data.cpu().float().clone()
 
 
 # --------------------------------------------------------------------------- ONNX
@@ -590,122 +535,173 @@ def _onnx_types() -> tuple[type["OnnxBundle"], type["OnnxRunner"]]:
     return OnnxBundle, OnnxRunner
 
 
-class _OnnxModelMixin:
-    """Load a shared bundle and expose its compiled preprocessing to model adapters."""
+def _load_onnx_bundle(
+    role: Literal["classifier", "detector"],
+    conf_limit: Any,
+    bundle_path: str | Path | None,
+    hf_repo: str | None,
+    hf_revision: str | None,
+) -> tuple[ModelMeta, "OnnxBundle"]:
+    """Validate `conf_limit`, resolve the bundle and take the model's metadata from it."""
+    _validate_conf_limit(conf_limit)
+    OnnxBundle, _ = _onnx_types()
+    bundle = OnnxBundle.load(
+        role, bundle_path=bundle_path, hf_repo=hf_repo, hf_revision=hf_revision
+    )
+    # The serving manifest owns the model's identity, weights location and card.
+    meta = ModelMeta(
+        info=_validated_info(bundle.manifest.info.model_dump()),
+        conf_limit=conf_limit,
+        weights=bundle.weights,
+        card=bundle.card,
+    )
+    return meta, bundle
 
-    _role: Literal["classifier", "detector"]
-    model: "OnnxRunner"
+
+def _build_onnx_runner(bundle: "OnnxBundle") -> "OnnxRunner":
+    """Prepare the CPU session and validate the graph against its manifest."""
+    _, OnnxRunner = _onnx_types()
+    return OnnxRunner(Path(bundle.graph_path), bundle.manifest)
+
+
+class OnnxClassifier(Classifier):
+    """Classifier that reads the graph's normalized probabilities in manifest class order.
+
+    Build it from a bundle with `from_config`. The runner holds the bundle's compiled
+    preprocessing, which the manifest owns completely.
+
+    Args:
+        meta: The model's metadata.
+        runner: The prepared ONNX session and preprocessing.
+        classes: The manifest's taxa in output order.
+    """
 
     def __init__(
-        self,
+        self, *, meta: ModelMeta, runner: "OnnxRunner", classes: Sequence[Taxon]
+    ):
+        super().__init__(meta=meta, classes=classes)
+        self.runner = runner
+
+    @classmethod
+    def from_config(
+        cls,
         *,
         conf_limit: float,
         bundle_path: str | Path | None = None,
         hf_repo: str | None = None,
         hf_revision: str | None = None,
-        **kwargs,
-    ):
-        """Resolve a manifest and let the base construct the model from its local graph."""
-        _validate_conf_limit(conf_limit)
-        OnnxBundle, _ = _onnx_types()
-        bundle = OnnxBundle.load(
-            self._role,
-            bundle_path=bundle_path,
-            hf_repo=hf_repo,
-            hf_revision=hf_revision,
+    ) -> Self:
+        """Build the classifier from a local or Hub bundle.
+
+        Args:
+            conf_limit: Minimum score for returned classifications.
+            bundle_path: Local directory containing the model bundle.
+            hf_repo: Hugging Face repository containing the bundle, instead of bundle_path.
+            hf_revision: Full commit hash when using hf_repo.
+
+        Returns:
+            The classifier.
+
+        Raises:
+            TypeError: An argument has the wrong type.
+            ValueError: An argument or the bundle is invalid, or the bundle is no classifier.
+            FileNotFoundError: A local bundle file is missing.
+        """
+        meta, bundle = _load_onnx_bundle(
+            "classifier", conf_limit, bundle_path, hf_repo, hf_revision
         )
-        self._manifest = bundle.manifest
-        self._set_manifest_classes(self._manifest.classes)
-        super().__init__(
-            info=self._manifest.info.model_dump(),
-            preprocessing=None,
-            conf_limit=conf_limit,
-            model_path=bundle.graph_path,
-            **kwargs,
-        )
-        # The serving manifest owns the complete preprocessing recipe and artifact identity.
-        self.transform = self.model.transform
-        self.weights = bundle.weights
-        self.card = bundle.card
+        classes = _validated_classes(bundle.manifest.classes)
+        return cls(meta=meta, runner=_build_onnx_runner(bundle), classes=classes)
 
-    def _load_model(self, weights: str | Path) -> "OnnxRunner":
-        """Prepare the CPU session and validate the graph against its manifest."""
-        _, OnnxRunner = _onnx_types()
-        return OnnxRunner(Path(weights), self._manifest)
-
-    @abstractmethod
-    def _set_manifest_classes(self, classes: list[Taxon] | list[str]) -> None:
-        """Map the manifest classes to this adapter's output labels."""
-
-
-class OnnxClassifier(_OnnxModelMixin, ClassifierBase):
-    """Classifier that reads the graph's normalized probabilities in manifest class order.
-
-    Args:
-        conf_limit: Minimum score for returned classifications.
-        bundle_path: Local directory containing the model bundle.
-        hf_repo: Hugging Face repository containing the bundle, instead of bundle_path.
-        hf_revision: Full commit hash when using hf_repo.
-    """
-
-    _role = "classifier"
-
-    def _set_manifest_classes(self, classes: list[Taxon] | list[str]) -> None:
-        """Configure the taxonomy entries in output order."""
-        self._set_classes(classes)
-
-    def _infer(
-        self, preprocessed: torch.Tensor
-    ) -> tuple[torch.Tensor, list[Classification]]:
-        """Check the graph's already-normalized output and map scores to taxa."""
-        probabilities = self.model.run(preprocessed)[0]
+    def _probabilities(self, image: Image.Image) -> torch.Tensor:
+        """Check the graph's already-normalized output and return it."""
+        probabilities = self.runner.run(self.runner.transform(image))[0]
         if _outside_unit_interval(probabilities).any():
             raise ValueError("ONNX classifier probabilities must lie in [0, 1]")
         if not torch.isclose(
             probabilities.sum(), probabilities.new_tensor(1.0), atol=1e-4
         ):
             raise ValueError("ONNX classifier probabilities must sum to 1")
-        return probabilities, self._make_classifications(probabilities)
+        return probabilities
 
 
-class OnnxDetector(_OnnxModelMixin, DetectorBase):
+class OnnxDetector(Detector):
     """Detector with decoded `[1, K, 6]` rows of xyxy, probability and class index.
 
     The graph and preprocessing must preserve box coordinates normalized to the original
     image. Rows with a score of zero are padding. Class indices index the manifest labels.
+    Build it from a bundle with `from_config`.
 
     Args:
-        conf_limit: Minimum score for returned detections.
-        bundle_path: Local directory containing the model bundle.
-        hf_repo: Hugging Face repository containing the bundle, instead of bundle_path.
-        hf_revision: Full commit hash when using hf_repo.
-        label_map: Optional mapping from graph labels to detection labels.
+        meta: The model's metadata.
+        runner: The prepared ONNX session and preprocessing.
+        labels: The manifest labels in class index order.
+        label_map: Renaming of the labels, see `Detector`.
     """
 
-    _role = "detector"
+    def __init__(
+        self,
+        *,
+        meta: ModelMeta,
+        runner: "OnnxRunner",
+        labels: Sequence[str],
+        label_map: Mapping[str, str],
+    ):
+        super().__init__(meta=meta, labels=labels, label_map=label_map)
+        self.runner = runner
 
-    def _set_manifest_classes(self, classes: list[Taxon] | list[str]) -> None:
-        """Configure the detector labels in class index order."""
-        self._labels = _validated_labels(classes)
+    @classmethod
+    def from_config(
+        cls,
+        *,
+        conf_limit: float,
+        bundle_path: str | Path | None = None,
+        hf_repo: str | None = None,
+        hf_revision: str | None = None,
+        label_map: Mapping[str, str] | None = None,
+    ) -> Self:
+        """Build the detector from a local or Hub bundle.
 
-    @property
-    def labels(self) -> tuple[str, ...]:
-        """The configured labels, indexed by the output's class column."""
-        return self._labels
+        Args:
+            conf_limit: Minimum score for returned detections.
+            bundle_path: Local directory containing the model bundle.
+            hf_repo: Hugging Face repository containing the bundle, instead of bundle_path.
+            hf_revision: Full commit hash when using hf_repo.
+            label_map: Optional mapping from graph labels to detection labels.
 
-    def _infer(
-        self, preprocessed: torch.Tensor
-    ) -> tuple[torch.Tensor, list[Detection]]:
-        """Detect and label boxes in one preprocessed tensor."""
-        rows = self.model.run(preprocessed)[0]
+        Returns:
+            The detector.
+
+        Raises:
+            TypeError: An argument has the wrong type.
+            ValueError: An argument or the bundle is invalid, or the bundle is no detector.
+            FileNotFoundError: A local bundle file is missing.
+        """
+        validated_label_map = _validated_label_map(label_map)
+        meta, bundle = _load_onnx_bundle(
+            "detector", conf_limit, bundle_path, hf_repo, hf_revision
+        )
+        labels = _validated_labels(bundle.manifest.classes)
+        return cls(
+            meta=meta,
+            runner=_build_onnx_runner(bundle),
+            labels=labels,
+            label_map=validated_label_map,
+        )
+
+    def _raw_boxes(
+        self, image: Image.Image
+    ) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
+        """Detect boxes in one image and check the graph's output."""
+        rows = self.runner.run(self.runner.transform(image))[0]
         if _outside_unit_interval(rows[:, 4]).any():
             raise ValueError("ONNX detector scores must lie in [0, 1]")
         # Mask computed once: padding (score 0) and rows below conf_limit are dropped here, and
         # only kept rows must carry valid boxes and class indices.
-        kept = rows[(rows[:, 4] > 0) & (rows[:, 4] >= self.conf_limit)]
+        kept = rows[(rows[:, 4] > 0) & (rows[:, 4] >= self.meta.conf_limit)]
         self._check_kept_rows(kept)
-        labels = [self._labels[int(class_index)] for class_index in kept[:, 5].tolist()]
-        return self._make_detections(kept[:, :4], kept[:, 4], labels)
+        labels = [self.labels[int(class_index)] for class_index in kept[:, 5].tolist()]
+        return kept[:, :4], kept[:, 4], labels
 
     def _check_kept_rows(self, rows: torch.Tensor) -> None:
         """Raise ValueError for kept rows with invalid boxes or class indices."""
@@ -720,15 +716,18 @@ class OnnxDetector(_OnnxModelMixin, DetectorBase):
         invalid = (
             (class_index != torch.round(class_index))
             | (class_index < 0)
-            | (class_index >= len(self._labels))
+            | (class_index >= len(self.labels))
         )
         if invalid.any():
             raise ValueError(
-                f"detector class indices must be integers in [0, {len(self._labels)})"
+                f"detector class indices must be integers in [0, {len(self.labels)})"
             )
 
 
 # --------------------------------------------------------------------- SpeciesNet
+
+# The SDK's predict only echoes its filepath into the result; models never see paths.
+SDK_FILEPATH_PLACEHOLDER = "<in-memory image>"
 
 
 def _check_speciesnet_args(hf_repo: str | None, preprocessing: Any) -> None:
@@ -754,36 +753,29 @@ def _check_speciesnet_args(hf_repo: str | None, preprocessing: Any) -> None:
         )
 
 
-class _SpeciesnetSdkMixin:
-    """Shared by the models wrapping a SpeciesNet SDK component."""
+def _construct_sdk(sdk_class: type, weights: str | Path, **kwargs) -> Any:
+    """Construct an SDK component for a model folder or id.
 
-    # The SDK's predict only echoes its filepath into the result; models never see paths.
-    SDK_FILEPATH_PLACEHOLDER = "<in-memory image>"
+    Callers pass the SDK class they look up at call time, so tests can replace it.
 
-    @staticmethod
-    def _construct_sdk(sdk_class: type, weights: str | Path, **kwargs) -> Any:
-        """Construct an SDK component for a model folder or id.
-
-        Callers pass the SDK class they look up at call time, so tests can replace it.
-
-        Raises:
-            ValueError: A local model folder's info.json lacks an entry.
-        """
-        try:
-            return sdk_class(str(weights), **kwargs)
-        except KeyError as error:
-            # anticipated: a local model folder whose info.json lacks an entry
-            raise ValueError(
-                f"SpeciesNet model {weights}: info.json lacks {error}"
-            ) from error
+    Raises:
+        ValueError: A local model folder's info.json lacks an entry.
+    """
+    try:
+        return sdk_class(str(weights), **kwargs)
+    except KeyError as error:
+        # anticipated: a local model folder whose info.json lacks an entry
+        raise ValueError(
+            f"SpeciesNet model {weights}: info.json lacks {error}"
+        ) from error
 
 
-class SpeciesnetDetector(_SpeciesnetSdkMixin, DetectorBase):
+class SpeciesnetDetector(Detector):
     """SpeciesNet's detector component (MegaDetector), returning all boxes with their SDK label.
 
     Labels are `animal`, `human` and `vehicle`. SpeciesNet preprocesses images itself
-    (letterbox to 1280), so `preprocessing` must be present but empty. The SDK drops boxes
-    below 0.01, so `conf_limit` must be >= 0.01.
+    (letterbox to 1280). The SDK drops boxes below 0.01, so `conf_limit` must be >= 0.01 (checked
+    by `from_config`).
 
     Kaggle models are downloaded and cached by the SDK (`kagglehub`). If the model's `info.json`
     lists the detector weights as a URL (as v4.0.3b does: MegaDetector v5a on GitHub), the SDK
@@ -791,21 +783,9 @@ class SpeciesnetDetector(_SpeciesnetSdkMixin, DetectorBase):
     truncated images process-wide (`PIL.ImageFile.LOAD_TRUNCATED_IMAGES = True`).
 
     Args:
-        info: See `ModelBase`.
-        model_path: Local SpeciesNet model folder (with `info.json`), a `kaggle:` id or an `hf:` id;
-            the SDK downloads and caches remote models. Defaults to SpeciesNet v4.0.3b.
-        preprocessing: Must be empty (`{}` or `None`).
-        conf_limit: Minimum box score, in [0.01, 1].
-        hf_repo: Not supported: it fetches one file, but a SpeciesNet model is a folder (use an
-            `hf:` id as `model_path` instead).
-        hf_filename: Only valid with `hf_repo`.
-        hf_revision: Only valid with `hf_repo`.
-        label_map: See `DetectorBase`; keys must be in `LABELS`.
-
-    Raises:
-        NotImplementedError: `hf_repo` was given.
-        TypeError: `preprocessing` is not a mapping, or `conf_limit` is not a number.
-        ValueError: Non-empty preprocessing, or `conf_limit` < 0.01.
+        meta: The model's metadata.
+        sdk: The loaded SDK detector, already on the CPU.
+        label_map: Renaming of the labels, see `Detector`; keys must be in `LABELS`.
     """
 
     DEFAULT_MODEL_PATH = "kaggle:google/speciesnet/pyTorch/v4.0.3b/1"
@@ -813,7 +793,14 @@ class SpeciesnetDetector(_SpeciesnetSdkMixin, DetectorBase):
     MIN_CONF_LIMIT = 0.01  # the SDK's fixed DETECTION_THRESHOLD
 
     def __init__(
-        self,
+        self, *, meta: ModelMeta, sdk: SpeciesNetDetector, label_map: Mapping[str, str]
+    ):
+        super().__init__(meta=meta, labels=self.LABELS, label_map=label_map)
+        self.sdk = sdk
+
+    @classmethod
+    def from_config(
+        cls,
         *,
         info: ModelInfo | Mapping[str, Any],
         preprocessing: Mapping[str, Mapping[str, Any]] | None,
@@ -823,46 +810,59 @@ class SpeciesnetDetector(_SpeciesnetSdkMixin, DetectorBase):
         hf_filename: str | None = None,
         hf_revision: str | None = None,
         label_map: Mapping[str, str] | None = None,
-    ):
+    ) -> Self:
+        """Build the detector from config keys, loading the SDK model on the CPU.
+
+        Args:
+            info: Name, version and description of the model (a `ModelInfo` or its mapping).
+            preprocessing: Must be empty (`{}` or `None`).
+            conf_limit: Minimum box score, in [0.01, 1].
+            model_path: Local SpeciesNet model folder (with `info.json`), a `kaggle:` id or an
+                `hf:` id; the SDK downloads and caches remote models. Defaults to v4.0.3b.
+            hf_repo: Not supported: it fetches one file, but a SpeciesNet model is a folder (use
+                an `hf:` id as `model_path` instead).
+            hf_filename: Only valid with `hf_repo`.
+            hf_revision: Only valid with `hf_repo`.
+            label_map: Optional renaming of `LABELS`.
+
+        Returns:
+            The detector.
+
+        Raises:
+            NotImplementedError: `hf_repo` was given.
+            TypeError: `preprocessing` is not a mapping, or `conf_limit` is not a number.
+            ValueError: Non-empty preprocessing, `conf_limit` < 0.01, an invalid `label_map`, or
+                a model folder whose info.json lacks an entry.
+        """
         _check_speciesnet_args(hf_repo, preprocessing)
         _validate_conf_limit(
             conf_limit
         )  # type check first, so the comparison below is safe
-        if conf_limit < self.MIN_CONF_LIMIT:
+        if conf_limit < cls.MIN_CONF_LIMIT:
             raise ValueError(
-                f"SpeciesNet drops boxes below {self.MIN_CONF_LIMIT}; conf_limit must be >= that"
+                f"SpeciesNet drops boxes below {cls.MIN_CONF_LIMIT}; conf_limit must be >= that"
             )
-        super().__init__(
-            info=info,
-            preprocessing=preprocessing,
-            conf_limit=conf_limit,
-            model_path=model_path,
-            hf_filename=hf_filename,
-            hf_revision=hf_revision,
-            label_map=label_map,
+        validated_label_map = _validated_label_map(label_map)
+        meta = _make_meta(
+            info, conf_limit, model_path, hf_repo, hf_filename, hf_revision
         )
-
-    @property
-    def labels(self) -> tuple[str, ...]:
-        """SpeciesNet's fixed detector labels."""
-        return self.LABELS
-
-    def _load_model(self, weights: str | Path) -> SpeciesNetDetector:
-        """Load the SDK detector and force it onto the CPU."""
-        detector = self._construct_sdk(SpeciesNetDetector, weights)
+        weights = resolve_weights(model_path, hf_repo, hf_filename, hf_revision)
+        sdk = _construct_sdk(SpeciesNetDetector, weights)
         # The SDK picks cuda/mps/cpu itself and has no device argument; `predict` reads these
         # instance attributes, so setting them is how inference is kept on the CPU. (On a GPU
         # host the checkpoint is briefly loaded onto the GPU before this move.)
-        detector.device = self.DEVICE
-        detector.model.to(self.DEVICE)
-        return detector
+        sdk.device = DEVICE
+        sdk.model.to(DEVICE)
+        return cls(meta=meta, sdk=sdk, label_map=validated_label_map)
 
-    def _infer(self, preprocessed: Image.Image) -> tuple[torch.Tensor, list[Detection]]:
+    def _raw_boxes(
+        self, image: Image.Image
+    ) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
         """Run the SDK on one image and convert its boxes to relative xyxy corners."""
         # `predict` only accepts RGB PIL images, so `preprocess` never returns None here and the
         # SDK's "failures" result (which has no "detections") cannot occur.
-        prediction = self.model.predict(
-            self.SDK_FILEPATH_PLACEHOLDER, self.model.preprocess(preprocessed)
+        prediction = self.sdk.predict(
+            SDK_FILEPATH_PLACEHOLDER, self.sdk.preprocess(image)
         )
         detections = prediction["detections"]
         xyxy = torch.tensor(
@@ -873,45 +873,57 @@ class SpeciesnetDetector(_SpeciesnetSdkMixin, DetectorBase):
             dtype=torch.float32,
         ).reshape(-1, 4)
         scores = torch.tensor([d["conf"] for d in detections], dtype=torch.float32)
-        return self._make_detections(xyxy, scores, [d["label"] for d in detections])
+        return xyxy, scores, [d["label"] for d in detections]
 
 
-class SpeciesnetClassifier(_SpeciesnetSdkMixin, ClassifierBase):
+class SpeciesnetClassifier(Classifier):
     """SpeciesNet's classifier component on a crop, without SpeciesNet's geofencing and rollup.
 
     Only crop classifiers (`always_crop` models such as v4.0.3a) are accepted: the pipeline
-    hands over the crop of one detection, which the SDK resizes to 480x480 itself, so
-    `preprocessing` must be present but empty. The taxonomy of each class comes from the
-    model's label file (`uuid;class;order;family;genus;species;common name`), so there is no
-    `classes` argument; empty label fields become `None`. Only the simple rollup of
-    `ClassifierBase` applies. Inference runs on CPU.
+    hands over the crop of one detection, which the SDK resizes to 480x480 itself. The taxonomy
+    of each class comes from the model's label file (`uuid;class;order;family;genus;species;common
+    name`); empty label fields become `None`. Only the simple rollup of `Classifier` applies.
+    Inference runs on CPU.
 
     Kaggle models are downloaded and cached by the SDK (`kagglehub`); as for the detector, the
     SDK also fetches the MegaDetector weights listed in the model's `info.json` on first use.
 
     Args:
-        info: See `ModelBase`.
-        model_path: Local SpeciesNet model folder (with `info.json`), a `kaggle:` id or an `hf:` id;
-            the SDK downloads and caches remote models. Defaults to SpeciesNet v4.0.3a.
-        preprocessing: Must be empty (`{}` or `None`).
-        conf_limit: Minimum confidence of a classification, in [0, 1].
-        hf_repo: Not supported: it fetches one file, but a SpeciesNet model is a folder (use an
-            `hf:` id as `model_path` instead).
-        hf_filename: Only valid with `hf_repo`.
-        hf_revision: Only valid with `hf_repo`.
+        meta: The model's metadata.
+        sdk: The loaded SDK classifier, on the CPU.
 
     Raises:
-        NotImplementedError: `hf_repo` was given.
-        TypeError: `preprocessing` is not a mapping.
-        ValueError: Non-empty preprocessing, a label line that is not a taxonomy or whose
-            taxonomy has a gap, or a model that is not a crop classifier.
+        ValueError: The model is not a crop classifier, a label line is not a taxonomy, has a
+            taxonomy gap, or the label lines are not unique.
     """
 
     DEFAULT_MODEL_PATH = "kaggle:google/speciesnet/pyTorch/v4.0.3a/1"
     CROP_MODEL_TYPE = "always_crop"  # the SDK's model type of crop classifiers
 
-    def __init__(
-        self,
+    def __init__(self, *, meta: ModelMeta, sdk: SpeciesNetClassifier):
+        model_type = sdk.model_info.type_
+        if model_type != self.CROP_MODEL_TYPE:
+            raise ValueError(
+                f"{meta.weights} is a '{model_type}' SpeciesNet model; classifying crops needs an "
+                f"'{self.CROP_MODEL_TYPE}' model such as {self.DEFAULT_MODEL_PATH}"
+            )
+        # by index, not dict order: label line i belongs to model output i
+        label_lines = [sdk.labels[index] for index in range(len(sdk.labels))]
+        # The SDK reports classes by label line, sorted by score, so lines must be unique (each
+        # starts with its uuid; several taxa do occur twice with different uuids).
+        self._label_index = {line: index for index, line in enumerate(label_lines)}
+        if len(self._label_index) != len(label_lines):
+            raise ValueError(
+                f"the label lines of SpeciesNet model {meta.weights} are not unique"
+            )
+        super().__init__(
+            meta=meta, classes=[_taxon_from_label(line) for line in label_lines]
+        )
+        self.sdk = sdk
+
+    @classmethod
+    def from_config(
+        cls,
         *,
         info: ModelInfo | Mapping[str, Any],
         preprocessing: Mapping[str, Mapping[str, Any]] | None,
@@ -920,63 +932,50 @@ class SpeciesnetClassifier(_SpeciesnetSdkMixin, ClassifierBase):
         hf_repo: str | None = None,
         hf_filename: str | None = None,
         hf_revision: str | None = None,
-    ):
-        _check_speciesnet_args(hf_repo, preprocessing)
-        super().__init__(
-            info=info,
-            preprocessing=preprocessing,
-            conf_limit=conf_limit,
-            model_path=model_path,
-            hf_filename=hf_filename,
-            hf_revision=hf_revision,
-        )
-        # by index, not dict order: label line i belongs to model output i
-        label_lines = [
-            self.model.labels[index] for index in range(len(self.model.labels))
-        ]
-        self._set_classes([_taxon_from_label(line) for line in label_lines])
-        # The SDK reports classes by label line, sorted by score, so lines must be unique (each
-        # starts with its uuid; several taxa do occur twice with different uuids).
-        self._label_index = {line: index for index, line in enumerate(label_lines)}
-        if len(self._label_index) != len(label_lines):
-            raise ValueError(
-                f"the label lines of SpeciesNet model {self.weights} are not unique"
-            )
+    ) -> Self:
+        """Build the classifier from config keys, loading the SDK model on the CPU.
 
-    def _load_model(self, weights: str | Path) -> SpeciesNetClassifier:
-        """Load the SDK classifier on the CPU and check that it classifies crops.
+        Args:
+            info: Name, version and description of the model (a `ModelInfo` or its mapping).
+            preprocessing: Must be empty (`{}` or `None`).
+            conf_limit: Minimum confidence of a classification, in [0, 1].
+            model_path: Local SpeciesNet model folder (with `info.json`), a `kaggle:` id or an
+                `hf:` id; the SDK downloads and caches remote models. Defaults to v4.0.3a.
+            hf_repo: Not supported: it fetches one file, but a SpeciesNet model is a folder (use
+                an `hf:` id as `model_path` instead).
+            hf_filename: Only valid with `hf_repo`.
+            hf_revision: Only valid with `hf_repo`.
+
+        Returns:
+            The classifier.
 
         Raises:
-            ValueError: The model is not a crop classifier (e.g. the `full_image` v4.0.3b).
+            NotImplementedError: `hf_repo` was given.
+            TypeError: `preprocessing` is not a mapping, or `conf_limit` is not a number.
+            ValueError: Non-empty preprocessing, `conf_limit` outside [0, 1], a model folder
+                whose info.json lacks an entry, or an invalid model (see the class).
         """
-        classifier = self._construct_sdk(
-            SpeciesNetClassifier, weights, device=self.DEVICE
+        _check_speciesnet_args(hf_repo, preprocessing)
+        meta = _make_meta(
+            info, conf_limit, model_path, hf_repo, hf_filename, hf_revision
         )
-        model_type = classifier.model_info.type_
-        if model_type != self.CROP_MODEL_TYPE:
-            raise ValueError(
-                f"{weights} is a '{model_type}' SpeciesNet model; classifying crops needs an "
-                f"'{self.CROP_MODEL_TYPE}' model such as {self.DEFAULT_MODEL_PATH}"
-            )
-        return classifier
+        weights = resolve_weights(model_path, hf_repo, hf_filename, hf_revision)
+        sdk = _construct_sdk(SpeciesNetClassifier, weights, device=DEVICE)
+        return cls(meta=meta, sdk=sdk)
 
-    def _infer(
-        self, preprocessed: Image.Image
-    ) -> tuple[torch.Tensor, list[Classification]]:
+    def _probabilities(self, image: Image.Image) -> torch.Tensor:
         """Classify the whole crop and return the probabilities in label order."""
         # The whole crop is the only box: the pipeline already cut the detection out.
-        crops = self.model.preprocess(
-            preprocessed,
+        crops = self.sdk.preprocess(
+            image,
             bboxes=[BBox(xmin=0.0, ymin=0.0, width=1.0, height=1.0)],
         )
-        prediction = self.model.predict(
-            self.SDK_FILEPATH_PLACEHOLDER, crops, num_classes=None
-        )
+        prediction = self.sdk.predict(SDK_FILEPATH_PLACEHOLDER, crops, num_classes=None)
         (classification,) = prediction["classifications_list"]
         probabilities = torch.zeros(len(self._label_index))
         for line, score in zip(classification["classes"], classification["scores"]):
             probabilities[self._label_index[line]] = score
-        return probabilities, self._make_classifications(probabilities)
+        return probabilities
 
 
 def _taxon_from_label(line: str) -> Taxon:
@@ -1029,7 +1028,7 @@ def read_config(path: str | Path) -> dict[str, Any]:
     return dict(config)
 
 
-def build_model(config: Mapping[str, Any]) -> ModelBase:
+def build_model(config: Mapping[str, Any]) -> Detector | Classifier:
     """Build a model from a config mapping.
 
     The required `type` key names the model class; all other keys are its constructor arguments,
@@ -1047,10 +1046,12 @@ def build_model(config: Mapping[str, Any]) -> ModelBase:
     """
     model_class = model_class_of(config)
     kwargs = {key: value for key, value in config.items() if key != "type"}
-    return model_class(**kwargs)
+    return model_class.from_config(**kwargs)
 
 
-def model_class_of(config: Mapping[str, Any]) -> type[ModelBase]:
+def model_class_of(
+    config: Mapping[str, Any],
+) -> type[Detector] | type[Classifier]:
     """The model class a config's `type` key names, without building the model.
 
     Args:
@@ -1088,7 +1089,7 @@ def model_class_of(config: Mapping[str, Any]) -> type[ModelBase]:
             )
 
 
-def load_model(path: str | Path) -> ModelBase:
+def load_model(path: str | Path) -> Detector | Classifier:
     """Build a model from a YAML config file (`build_model(read_config(path))`).
 
     Raises:

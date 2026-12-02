@@ -679,10 +679,13 @@ The code lives in `src/ml_pipeline/`. Dependencies point downwards: the API call
 | `analysis/schemas.py` | Response schemas of `/analyze` (`AnalyzeResponse`, `ImageResult`). |
 | `session/session.py` | `Session` (the running detector and classifier, their configs and creation time), `ConfigSource` (a config mapping and its source) and `build_session(detector, classifier)`. A session needs a detector that can output `animal`. |
 | `session/schemas.py` | Response schemas of the session endpoints (`SessionInfo`, `DetectorCard`, `ClassifierCard`). |
-| `models/model.py` | The model contract and all model types: `ModelBase`, `DetectorBase`, `ClassifierBase`, the YOLO, SpeciesNet and ONNX adapters, plus config handling (`read_config`, `build_model`, `model_class_of`, `load_model`), preprocessing (`build_transform`) and weight resolution (`resolve_weights`). |
+| `models/model.py` | The model backends: the YOLO, SpeciesNet and ONNX detectors and classifiers, each with a `from_config` classmethod that validates its config, loads the artifacts and calls its constructor. Also config handling (`read_config`, `build_model`, `model_class_of`, `load_model`), preprocessing (`build_transform`) and weight resolution (`resolve_weights`). |
 | `models/onnx_bundle.py` | Reads and validates a versioned ONNX bundle (`config.yaml` manifest, graph, model card) from a local directory or a pinned Hugging Face Hub commit. |
 | `models/onnx_runtime.py` | `OnnxRunner`: checks the graph against its manifest, builds the preprocessing pipeline and runs one CPU ONNX Runtime session. Imported only when an ONNX model is selected, because ONNX Runtime initializes native code on import. |
-| `core/types.py` | Domain types shared by models, analysis and session: `Detection`, `Classification`, `Taxon`, `BoundingBox`, `ModelInfo`, and `CLASSIFIED_LABEL` (`animal`). |
+| `core/types.py` | Domain types shared by models, analysis and session: `Detection`, `Classification`, `Taxon`, `BoundingBox`, `ModelInfo`, `ModelMeta` (info, confidence limit, weights and card of a running model), and `CLASSIFIED_LABEL` (`animal`). |
+| `core/detector.py` | `Detector`: the detector abstraction. Its `predict` checks the image, calls the backend's `_raw_boxes` and applies the confidence limit, the stable descending sort and the label map. |
+| `core/classifier.py` | `Classifier`: the classifier abstraction. Its `predict` checks the image, calls the backend's `_probabilities` and returns the classes at or above the confidence limit or, if none, the rolled-up taxa. |
+| `core/image_check.py` | `require_rgb_image`: the input check shared by both `predict` methods. |
 | `core/errors.py` | `WeightsDownloadError`, shared by the model loaders and the API. |
 | `core/hub.py` | `download`: fetches one file from the Hugging Face Hub and turns download failures into `WeightsDownloadError`. |
 | `core/rollup.py` | `TaxonomyRollup`: sums class probabilities per higher taxon when no single class reaches the classifier's `conf_limit`, and rejects taxonomies with gaps. |
@@ -717,6 +720,9 @@ flowchart TD
     end
     subgraph core["core/"]
         types["types.py"]
+        detector["detector.py"]
+        classifier["classifier.py"]
+        image_check["image_check.py"]
         errors["errors.py"]
         hub["hub.py"]
         rollup["rollup.py"]
@@ -733,15 +739,24 @@ flowchart TD
     pipeline --> images
     pipeline --> analysis_schemas
     pipeline --> types
-    pipeline -. "type hints, until phase 3" .-> model
+    pipeline --> detector
+    pipeline --> classifier
     images --> types
     session --> model
+    session --> detector
+    session --> classifier
     session --> session_schemas
     session --> types
     analysis_schemas --> types
     session_schemas --> types
     model --> hub
-    model --> rollup
+    model --> detector
+    model --> classifier
+    detector --> types
+    detector --> image_check
+    classifier --> rollup
+    classifier --> types
+    classifier --> image_check
     rollup --> types
     model --> types
     hub --> errors
@@ -756,87 +771,79 @@ flowchart TD
 
 #### Model hierarchy
 
-`ModelBase` owns construction and the `predict` flow (check the image, preprocess, `_infer`). The detector and classifier bases add the shared postprocessing (confidence filter, stable sort, label map or taxonomy with its rollup). Each backend is a mixin for loading plus one of the two bases. A model type is chosen by the `type` key of its config (`model_class_of`).
+`Detector` and `Classifier` are the abstractions the session and the analysis depend on. Their `predict` checks the image, calls one abstract hook (`_raw_boxes` / `_probabilities`) and applies the shared postprocessing (confidence filter, stable sort, label map or taxonomy with its rollup). They know nothing about weights, loading or preprocessing: a backend's keyword-only constructor takes ready objects (a loaded model, a transform, an SDK component) and does the checks between them, and its `from_config` classmethod validates a config, loads the artifacts and calls the constructor. A model type is chosen by the `type` key of its config (`model_class_of`), and `build_model` calls `from_config`. The shared loading code is in private module functions of `models/model.py`.
 
 ```mermaid
 classDiagram
     direction TB
 
-    class ModelBase~T~ {
-        <<abstract>>
+    class ModelMeta {
+        <<frozen dataclass>>
         +ModelInfo info
         +float conf_limit
         +str weights
         +str card
-        +Transform transform
-        +predict(image) tuple
-        #_preprocess(image)
-        #_load_model(weights)*
-        #_infer(preprocessed)*
     }
-    class DetectorBase {
+    class Detector {
         <<abstract>>
+        +ModelMeta meta
+        +tuple labels
         +dict label_map
-        +labels* tuple
         +output_labels list
-        #_make_detections(xyxy, scores, labels)
+        +predict(image) tuple
+        #_raw_boxes(image)*
     }
-    class ClassifierBase {
+    class Classifier {
         <<abstract>>
+        +ModelMeta meta
         +list classes
-        #_set_classes(classes)
-        #_make_classifications(probabilities)
+        +predict(image) tuple
+        #_probabilities(image)*
     }
     class TaxonomyRollup {
         +apply(probabilities, conf_limit) list
     }
 
-    class UltralyticsMixin["_UltralyticsMixin"] {
-        #_load_model(weights)
-        #_run_yolo(image)
+    class YoloDetector {
+        +from_config(**config)$
     }
-    class SpeciesnetSdkMixin["_SpeciesnetSdkMixin"] {
-        #_construct_sdk(sdk_class, weights)$
+    class SpeciesnetDetector {
+        +from_config(**config)$
     }
-    class OnnxModelMixin["_OnnxModelMixin"] {
-        #_load_model(weights)
-        #_set_manifest_classes(classes)*
+    class OnnxDetector {
+        +from_config(**config)$
+    }
+    class YoloClassifier {
+        +from_config(**config)$
+    }
+    class SpeciesnetClassifier {
+        +from_config(**config)$
+    }
+    class OnnxClassifier {
+        +from_config(**config)$
     }
 
-    class YoloDetector
-    class SpeciesnetDetector
-    class OnnxDetector
-    class YoloClassifier
-    class SpeciesnetClassifier
-    class OnnxClassifier
-
-    ModelBase <|-- DetectorBase
-    ModelBase <|-- ClassifierBase
-    DetectorBase <|-- YoloDetector
-    DetectorBase <|-- SpeciesnetDetector
-    DetectorBase <|-- OnnxDetector
-    ClassifierBase <|-- YoloClassifier
-    ClassifierBase <|-- SpeciesnetClassifier
-    ClassifierBase <|-- OnnxClassifier
-    ClassifierBase *-- TaxonomyRollup
-    UltralyticsMixin <|-- YoloDetector
-    UltralyticsMixin <|-- YoloClassifier
-    SpeciesnetSdkMixin <|-- SpeciesnetDetector
-    SpeciesnetSdkMixin <|-- SpeciesnetClassifier
-    OnnxModelMixin <|-- OnnxDetector
-    OnnxModelMixin <|-- OnnxClassifier
+    Detector --> ModelMeta
+    Classifier --> ModelMeta
+    Detector <|-- YoloDetector
+    Detector <|-- SpeciesnetDetector
+    Detector <|-- OnnxDetector
+    Classifier <|-- YoloClassifier
+    Classifier <|-- SpeciesnetClassifier
+    Classifier <|-- OnnxClassifier
+    Classifier *-- TaxonomyRollup
 ```
 
 #### ONNX bundle
 
-The ONNX adapters share one loading path: the bundle is resolved and validated first, then the runner is built from its manifest.
+The ONNX adapters share one loading path (two private functions of `models/model.py`): the bundle is resolved and validated first, then the runner is built from its manifest.
 
 ```mermaid
 classDiagram
     direction LR
 
-    class OnnxModelMixin["_OnnxModelMixin"] {
-        #_load_model(weights)
+    class OnnxBackends["OnnxDetector / OnnxClassifier"] {
+        +from_config(**config)$
     }
     class OnnxBundle {
         <<frozen dataclass>>
@@ -867,8 +874,8 @@ classDiagram
         +run(image_tensor) Tensor
     }
 
-    OnnxModelMixin ..> OnnxBundle : loads
-    OnnxModelMixin ..> OnnxRunner : builds
+    OnnxBackends ..> OnnxBundle : loads
+    OnnxBackends ..> OnnxRunner : builds
     OnnxBundle *-- Manifest
     OnnxBundle ..> BundleSource : reads files via
     OnnxRunner ..> Manifest : validates graph against
@@ -896,8 +903,8 @@ classDiagram
     }
     class Session {
         <<frozen dataclass>>
-        +DetectorBase detector
-        +ClassifierBase classifier
+        +Detector detector
+        +Classifier classifier
         +ConfigSource detector_config
         +ConfigSource classifier_config
         +datetime created_at
@@ -1051,6 +1058,6 @@ The session is built on the first request that needs it (`get_session` in `api/r
 
 ### Adding a model type
 
-1. Subclass `DetectorBase` or `ClassifierBase` in `models/model.py` and implement `_load_model` and `_infer`. Use `_make_detections` or `_make_classifications` for confidence filtering, sorting and labelling. Validate constructor arguments before calling `super().__init__`, so configuration errors surface before any download.
+1. Subclass `Detector` or `Classifier` in `models/model.py` and implement `_raw_boxes` or `_probabilities`; the base class applies the image check, confidence filtering, sorting and labelling. Give the class a keyword-only constructor that takes ready objects and checks them against each other, and a `from_config` classmethod that validates the config keys before loading anything, so configuration errors surface before any download.
 2. Register the class name in `model_class_of`, which is the single place that maps the config key `type` to a class.
 3. Add tests first, following the workflow in [AGENTS.md](AGENTS.md#workflow), and describe the new config keys in this README.

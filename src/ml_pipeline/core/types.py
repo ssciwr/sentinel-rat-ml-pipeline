@@ -1,5 +1,7 @@
 """Domain types shared by the models, the features and the API."""
 
+from dataclasses import dataclass
+
 from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator
 
 # only detections with this label are passed to species classification; a session's
@@ -72,3 +74,20 @@ class Detection(BaseModel):
     confidence: float
     bbox: BoundingBox
     classifications: list[Classification] = []
+
+
+@dataclass(frozen=True)
+class ModelMeta:
+    """What a running model reports about itself, independent of how it was loaded.
+
+    Attributes:
+        info: Name, version and description of the model.
+        conf_limit: Minimum confidence of returned detections / classifications, in [0, 1].
+        weights: Where the model's weights come from (a path, an id or a Hub reference).
+        card: The model card text.
+    """
+
+    info: ModelInfo
+    conf_limit: float
+    weights: str
+    card: str

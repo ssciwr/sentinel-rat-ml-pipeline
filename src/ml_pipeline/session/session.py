@@ -6,10 +6,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
+from ml_pipeline.core.classifier import Classifier
+from ml_pipeline.core.detector import Detector
 from ml_pipeline.core.types import CLASSIFIED_LABEL
 from ml_pipeline.models.model import (
-    ClassifierBase,
-    DetectorBase,
     build_model,
     model_class_of,
     read_config,
@@ -78,8 +78,8 @@ class Session:
         created_at: When the session was built (UTC).
     """
 
-    detector: DetectorBase
-    classifier: ClassifierBase
+    detector: Detector
+    classifier: Classifier
     detector_config: ConfigSource
     classifier_config: ConfigSource
     created_at: datetime
@@ -110,8 +110,8 @@ class Session:
                 be loaded (see `ml_pipeline.models.model.build_model`).
             WeightsDownloadError: Weights could not be downloaded from the Hugging Face Hub.
         """
-        _check_kind(detector_config, DetectorBase, "detector")
-        _check_kind(classifier_config, ClassifierBase, "classifier")
+        _check_kind(detector_config, Detector, "detector")
+        _check_kind(classifier_config, Classifier, "classifier")
         detector = build_model(detector_config.values)
         if CLASSIFIED_LABEL not in detector.output_labels:
             raise ValueError(
@@ -136,21 +136,21 @@ class Session:
         detector_card = DetectorCard(
             role="detector",
             type=type(self.detector).__name__,
-            info=self.detector.info,
+            info=self.detector.meta.info,
             source=self.detector_config.source,
-            conf_limit=self.detector.conf_limit,
-            weights=self.detector.weights,
-            card=self.detector.card,
+            conf_limit=self.detector.meta.conf_limit,
+            weights=self.detector.meta.weights,
+            card=self.detector.meta.card,
             labels=self.detector.output_labels,
         )
         classifier_card = ClassifierCard(
             role="classifier",
             type=type(self.classifier).__name__,
-            info=self.classifier.info,
+            info=self.classifier.meta.info,
             source=self.classifier_config.source,
-            conf_limit=self.classifier.conf_limit,
-            weights=self.classifier.weights,
-            card=self.classifier.card,
+            conf_limit=self.classifier.meta.conf_limit,
+            weights=self.classifier.meta.weights,
+            card=self.classifier.meta.card,
             num_classes=len(self.classifier.classes),
         )
         return SessionInfo(
