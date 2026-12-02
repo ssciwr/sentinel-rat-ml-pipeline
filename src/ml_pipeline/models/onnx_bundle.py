@@ -50,12 +50,6 @@ class _TransformSpec(_ManifestRecord):
     kwargs: dict[str, JsonValue] = Field(default_factory=dict)
 
 
-class _CalibrationSpec(_ManifestRecord):
-    """The bundle explicitly selects no additional calibration in version 1."""
-
-    method: Literal["none"]
-
-
 class _Manifest(_ManifestRecord):
     """Version 1 of the inference contract encoded by config.yaml."""
 
@@ -68,7 +62,6 @@ class _Manifest(_ManifestRecord):
     output: _OutputSpec
     classes: Annotated[list[Taxon] | list[str], Field(min_length=1)]
     preprocessing: Annotated[list[_TransformSpec], Field(min_length=1)]
-    calibration: _CalibrationSpec
 
     @model_validator(mode="after")
     def _validate_contract(self) -> Self:
@@ -156,11 +149,13 @@ class OnnxBundle:
         manifest: Validated serving contract from config.yaml.
         graph_path: Local path of the declared model graph.
         weights: The graph location reported by the session.
+        card: Text of the bundle's README.md (the model card).
     """
 
     manifest: _Manifest
     graph_path: Path
     weights: str
+    card: str
 
     @classmethod
     def load(
@@ -180,7 +175,7 @@ class OnnxBundle:
             hf_revision: Full commit hash of the Hub repository.
 
         Returns:
-            Bundle with a validated manifest and graph path.
+            Bundle with a validated manifest, graph path and model card text.
 
         Raises:
             ValueError: The source, manifest, or role is invalid.
@@ -197,5 +192,5 @@ class OnnxBundle:
         if manifest.role != role:
             raise ValueError(f"the {role} deployment needs a {role} bundle, got {manifest.role}")
 
-        source.file("README.md")
-        return cls(manifest, source.file(manifest.model_file), source.describe(manifest.model_file))
+        card = source.file("README.md").read_text(encoding="utf-8")
+        return cls(manifest, source.file(manifest.model_file), source.describe(manifest.model_file), card)

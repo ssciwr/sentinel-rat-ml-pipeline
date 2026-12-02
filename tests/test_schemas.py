@@ -57,6 +57,7 @@ CARD_FIELDS = {
     "source": "/etc/ml/detector.yaml",
     "conf_limit": 0.1,
     "weights": "kaggle:google/speciesnet/pyTorch/v4.0.3b/1",
+    "card": "# speciesnet-detector\n",
 }
 DETECTOR_CARD = CARD_FIELDS | {"role": "detector", "labels": ["animal", "human", "vehicle"]}
 CLASSIFIER_CARD = CARD_FIELDS | {"type": "SpeciesnetClassifier", "role": "classifier", "num_classes": 2498}

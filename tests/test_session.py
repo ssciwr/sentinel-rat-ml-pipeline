@@ -86,6 +86,7 @@ def test_session_info_has_one_card_per_model(service_session, service_configs):
         source=str(detector_config),
         conf_limit=0.5,
         weights=str(Path(config_values(detector_config)["bundle_path"]) / "model.onnx"),
+        card=(Path(config_values(detector_config)["bundle_path"]) / "README.md").read_text(),
         labels=DETECTOR_LABELS,
     )
     assert classifier_card == ClassifierCard(
@@ -95,6 +96,7 @@ def test_session_info_has_one_card_per_model(service_session, service_configs):
         source=str(classifier_config),
         conf_limit=0.05,
         weights=str(Path(config_values(classifier_config)["bundle_path"]) / "model.onnx"),
+        card=(Path(config_values(classifier_config)["bundle_path"]) / "README.md").read_text(),
         num_classes=len(COLOUR_TAXA),
     )
 

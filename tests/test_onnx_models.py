@@ -57,7 +57,6 @@ def _write_bundle(
         "output": {"name": "output0", "dtype": "float32", "shape": output_shape, "score_semantics": "probabilities"},
         "classes": classes,
         "preprocessing": preprocessing,
-        "calibration": {"method": "none"},
     }
     (directory / "config.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
     (directory / "README.md").write_text(
