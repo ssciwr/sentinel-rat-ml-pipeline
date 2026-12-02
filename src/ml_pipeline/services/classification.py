@@ -2,8 +2,8 @@
 
 from PIL import Image
 
+from ml_pipeline.core.types import Classification
 from ml_pipeline.models.model import ClassifierBase
-from ml_pipeline.schemas.analysis import Classification
 
 
 def classify_species(

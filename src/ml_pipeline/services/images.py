@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
-from ml_pipeline.schemas.analysis import BoundingBox
+from ml_pipeline.core.types import BoundingBox
 
 
 def load_image(watch_folder: Path, image_path: str) -> Image.Image:

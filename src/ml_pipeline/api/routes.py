@@ -5,10 +5,11 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
+from ml_pipeline.api.schemas import AnalyzeRequest, SessionRequest
 from ml_pipeline.config import settings
-from ml_pipeline.models.model import WeightsDownloadError
-from ml_pipeline.schemas.analysis import AnalyzeRequest, AnalyzeResponse
-from ml_pipeline.schemas.session import SessionInfo, SessionRequest
+from ml_pipeline.core.errors import WeightsDownloadError
+from ml_pipeline.schemas.analysis import AnalyzeResponse
+from ml_pipeline.schemas.session import SessionInfo
 from ml_pipeline.services.analysis import analyze_images
 from ml_pipeline.services.session import Session, SessionConfigError, build_session
 

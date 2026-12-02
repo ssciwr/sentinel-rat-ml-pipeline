@@ -12,7 +12,7 @@ Every model follows one contract:
 - `predict(image)` takes one RGB PIL image (loading files is the caller's job), preprocesses it,
   runs the model and returns `(probabilities, payload)`: detectors return box scores and labelled
   `Detection`s, classifiers return the full probability vector and `Classification`s (of the
-  classes that reach the confidence limit or, if none does, of higher taxa, see `models.rollup`).
+  classes that reach the confidence limit or, if none does, of higher taxa, see `core.rollup`).
 
 There is no batching: every call processes one image. All inference runs on CPU.
 """
@@ -22,11 +22,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-# httpx2 is huggingface_hub's HTTP client (a dependency of it); its network errors are no OSErrors
-import httpx2
 import torch
 import yaml
-from huggingface_hub import hf_hub_download
 from PIL import Image
 from speciesnet.classifier import SpeciesNetClassifier
 from speciesnet.detector import SpeciesNetDetector
@@ -35,9 +32,9 @@ from torchvision.transforms import v2
 from ultralytics import YOLO
 from ultralytics.utils.downloads import GITHUB_ASSETS_NAMES
 
-from ml_pipeline.models.artifacts import WeightsDownloadError
-from ml_pipeline.models.rollup import TaxonomyRollup
-from ml_pipeline.schemas.analysis import (
+from ml_pipeline.core import hub
+from ml_pipeline.core.rollup import TaxonomyRollup
+from ml_pipeline.core.types import (
     BoundingBox,
     Classification,
     Detection,
@@ -165,19 +162,7 @@ def resolve_weights(
             raise ValueError(
                 "hf_repo needs hf_filename: the file to download from the repository"
             )
-        try:
-            return Path(
-                hf_hub_download(
-                    repo_id=hf_repo, filename=hf_filename, revision=hf_revision
-                )
-            )
-        except (OSError, httpx2.HTTPError) as error:
-            # huggingface_hub reports HTTP and cache failures as OSError subclasses (like a missing
-            # local file) and lets httpx2's network errors through; a separate type lets callers
-            # tell download failures from config errors
-            raise WeightsDownloadError(
-                f"cannot download {hf_filename!r} from HF Hub repo {hf_repo!r}: {error}"
-            ) from error
+        return hub.download(hf_repo, hf_filename, hf_revision)
 
 
 def _describe_weights(

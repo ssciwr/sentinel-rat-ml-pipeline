@@ -473,7 +473,9 @@ def test_post_session_with_failing_hub_download_is_rejected(
     response = client.post("/api/v1/session", json={"classifier": uploaded})
 
     assert response.status_code == 502
-    assert response.json()["detail"]
+    detail = response.json()["detail"]
+    assert uploaded["hf_repo"] in detail
+    assert uploaded["hf_revision"] in detail
     assert client.get("/api/v1/session").json() == old
 
 

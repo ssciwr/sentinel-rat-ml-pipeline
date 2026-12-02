@@ -1,4 +1,4 @@
-"""Tests for the taxonomic rollup (`ml_pipeline.models.rollup`).
+"""Tests for the taxonomic rollup (`ml_pipeline.core.rollup`).
 
 The classifier calls the rollup only when no single class passes `conf_limit`, so the tests
 apply it only to such probability vectors.
@@ -12,8 +12,8 @@ import torch
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from ml_pipeline.models.rollup import TaxonomyRollup
-from ml_pipeline.schemas.analysis import Taxon
+from ml_pipeline.core.rollup import TaxonomyRollup
+from ml_pipeline.core.types import Taxon
 from tests.taxonomy_support import (
     RANKS,
     deepest_rank,

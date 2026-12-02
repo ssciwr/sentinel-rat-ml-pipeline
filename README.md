@@ -666,12 +666,13 @@ See [AGENTS.md](AGENTS.md) for the coding guidelines and the test-driven impleme
 
 ### Modules
 
-The code lives in `src/ml_pipeline/`. Dependencies point downwards: the API calls services, services call models, and everything shares the schemas.
+The code lives in `src/ml_pipeline/`. Dependencies point downwards: the API calls services, services call models, and everything shares the core types and errors.
 
 | Module | Purpose |
 | --- | --- |
 | `main.py` | Creates the FastAPI app, mounts the router under `/api/v1`, defines `/health` and `/`, starts Uvicorn. Holds the running session in `app.state.session`. |
 | `config.py` | `Settings` (pydantic-settings): `ML_PIPELINE_PORT`, `DETECTOR_CONFIG`, `CLASSIFIER_CONFIG`, `WATCH_FOLDER_DOCKER`, read from the process environment. |
+| `api/schemas.py` | Request schemas of the API (`AnalyzeRequest`, `SessionRequest`). |
 | `api/routes.py` | The HTTP endpoints. Resolves the current session (`get_session`, built lazily on first use) and translates build errors into 503, 422 and 502 responses. |
 | `services/analysis.py` | Orchestrates one request: per image load, detect, crop every `animal` detection, classify the crop. Logs and skips images that cannot be loaded. |
 | `services/detection.py`, `services/classification.py` | Thin wrappers that run the session's detector on an image and its classifier on a crop. |
@@ -680,10 +681,12 @@ The code lives in `src/ml_pipeline/`. Dependencies point downwards: the API call
 | `models/model.py` | The model contract and all model types: `ModelBase`, `DetectorBase`, `ClassifierBase`, the YOLO, SpeciesNet and ONNX adapters, plus config handling (`read_config`, `build_model`, `model_class_of`, `load_model`), preprocessing (`build_transform`) and weight resolution (`resolve_weights`). |
 | `models/onnx_bundle.py` | Reads and validates a versioned ONNX bundle (`config.yaml` manifest, graph, model card) from a local directory or a pinned Hugging Face Hub commit. |
 | `models/onnx_runtime.py` | `OnnxRunner`: checks the graph against its manifest, builds the preprocessing pipeline and runs one CPU ONNX Runtime session. Imported only when an ONNX model is selected, because ONNX Runtime initializes native code on import. |
-| `models/rollup.py` | `TaxonomyRollup`: sums class probabilities per higher taxon when no single class reaches the classifier's `conf_limit`, and rejects taxonomies with gaps. |
-| `models/artifacts.py` | `WeightsDownloadError`, shared by the model loaders. |
-| `schemas/analysis.py` | Request and response schemas of `/analyze` (`AnalyzeRequest`, `AnalyzeResponse`, `ImageResult`, `Detection`, `Classification`, `Taxon`, `BoundingBox`, `ModelInfo`). |
-| `schemas/session.py` | Schemas of the session endpoints (`SessionInfo`, `DetectorCard`, `ClassifierCard`, `SessionRequest`). |
+| `core/types.py` | Domain types shared by models, services and schemas: `Detection`, `Classification`, `Taxon`, `BoundingBox`, `ModelInfo`. |
+| `core/errors.py` | `WeightsDownloadError`, shared by the model loaders and the API. |
+| `core/hub.py` | `download`: fetches one file from the Hugging Face Hub and turns download failures into `WeightsDownloadError`. |
+| `core/rollup.py` | `TaxonomyRollup`: sums class probabilities per higher taxon when no single class reaches the classifier's `conf_limit`, and rejects taxonomies with gaps. |
+| `schemas/analysis.py` | Response schemas of `/analyze` (`AnalyzeResponse`, `ImageResult`). |
+| `schemas/session.py` | Response schemas of the session endpoints (`SessionInfo`, `DetectorCard`, `ClassifierCard`). |
 
 Outside the package, `configs/` holds the baseline model configs, `tests/` the unit, property-based and integration tests, and the [Dockerfile](Dockerfile) builds the container.
 
@@ -697,6 +700,7 @@ flowchart TD
     end
     subgraph api["api/"]
         routes["routes.py"]
+        api_schemas["schemas.py"]
     end
     subgraph services["services/"]
         analysis["analysis.py"]
@@ -709,8 +713,12 @@ flowchart TD
         model["model.py"]
         onnx_bundle["onnx_bundle.py"]
         onnx_runtime["onnx_runtime.py"]
+    end
+    subgraph core["core/"]
+        types["types.py"]
+        errors["errors.py"]
+        hub["hub.py"]
         rollup["rollup.py"]
-        artifacts["artifacts.py"]
     end
     subgraph schemas["schemas/"]
         schemas_analysis["analysis.py"]
@@ -721,6 +729,8 @@ flowchart TD
     main --> config
     routes --> analysis
     routes --> session
+    routes --> api_schemas
+    routes --> errors
     routes --> schemas_analysis
     routes --> schemas_session
     analysis --> detection
@@ -728,22 +738,27 @@ flowchart TD
     analysis --> images
     analysis --> session
     analysis --> schemas_analysis
+    analysis --> types
     detection --> model
     classification --> model
-    images --> schemas_analysis
+    images --> types
+    detection --> types
+    classification --> types
     session --> config
     session --> model
     session --> schemas_session
-    schemas_session --> schemas_analysis
-    model --> artifacts
+    schemas_analysis --> types
+    schemas_session --> types
+    model --> hub
     model --> rollup
-    rollup --> schemas_analysis
-    model --> schemas_analysis
+    rollup --> types
+    model --> types
+    hub --> errors
     model -. "loaded lazily for ONNX models" .-> onnx_bundle
     model -. "loaded lazily for ONNX models" .-> onnx_runtime
     onnx_runtime --> onnx_bundle
-    onnx_bundle --> artifacts
-    onnx_bundle --> schemas_analysis
+    onnx_bundle --> hub
+    onnx_bundle --> types
 ```
 
 ### Class diagrams

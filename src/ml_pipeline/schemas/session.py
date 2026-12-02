@@ -1,11 +1,11 @@
 """Schemas of the session endpoints: model cards of the running models and new-session requests."""
 
 from datetime import datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ml_pipeline.schemas.analysis import ModelInfo
+from ml_pipeline.core.types import ModelInfo
 
 
 class ModelCard(BaseModel):
@@ -42,16 +42,3 @@ class SessionInfo(BaseModel):
     created_at: datetime
     # detector first, then classifier; `role` decides the card type
     models: list[Annotated[DetectorCard | ClassifierCard, Field(discriminator="role")]]
-
-
-class SessionRequest(BaseModel):
-    """Request for a new session: complete model configs (the YAML keys, as JSON objects) per role.
-
-    A role without a config is built from its env setting (`DETECTOR_CONFIG` / `CLASSIFIER_CONFIG`).
-    """
-
-    # a misspelled role must be an error, not a silent rebuild of that role from env
-    model_config = ConfigDict(extra="forbid")
-
-    detector: dict[str, Any] | None = None
-    classifier: dict[str, Any] | None = None

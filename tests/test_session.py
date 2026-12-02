@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from ml_pipeline.core.types import ModelInfo
 from ml_pipeline.models.model import OnnxClassifier, OnnxDetector
-from ml_pipeline.schemas.analysis import ModelInfo
 from ml_pipeline.schemas.session import ClassifierCard, DetectorCard, SessionInfo
 from ml_pipeline.services.session import ModelConfig, Session
 from tests.service_support import (

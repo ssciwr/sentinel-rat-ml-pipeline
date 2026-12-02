@@ -2,8 +2,8 @@
 
 from PIL import Image
 
+from ml_pipeline.core.types import Detection
 from ml_pipeline.models.model import DetectorBase
-from ml_pipeline.schemas.analysis import Detection
 
 
 def detect_animals(detector: DetectorBase, image: Image.Image) -> list[Detection]:

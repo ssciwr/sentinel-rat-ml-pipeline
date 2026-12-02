@@ -14,25 +14,30 @@ import re
 import socket
 from pathlib import Path
 
-import httpx2
 import numpy as np
 import onnx
 import pytest
 import torch
 import yaml
-from huggingface_hub.errors import LocalEntryNotFoundError, OfflineModeIsEnabled
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from onnx import TensorProto, helper
 from PIL import Image, ImageOps
 from torchvision.transforms import v2
 
+from ml_pipeline.core.errors import WeightsDownloadError
+from ml_pipeline.core.types import (
+    BoundingBox,
+    Classification,
+    Detection,
+    ModelInfo,
+    Taxon,
+)
 from ml_pipeline.models.model import (
     OnnxClassifier,
     OnnxDetector,
     SpeciesnetClassifier,
     SpeciesnetDetector,
-    WeightsDownloadError,
     YoloClassifier,
     YoloDetector,
     build_model,
@@ -41,13 +46,6 @@ from ml_pipeline.models.model import (
     model_class_of,
     read_config,
     resolve_weights,
-)
-from ml_pipeline.schemas.analysis import (
-    BoundingBox,
-    Classification,
-    Detection,
-    ModelInfo,
-    Taxon,
 )
 from tests import tiny_models
 from tests.taxonomy_support import deepest_rank, probability_vector, weighted_taxa
@@ -994,38 +992,20 @@ def hub_stub(monkeypatch, tmp_path):
         calls.append({"repo_id": repo_id, "filename": filename, "revision": revision})
         return str(tmp_path / filename)
 
-    monkeypatch.setattr(
-        "ml_pipeline.models.model.hf_hub_download", fake_hf_hub_download
-    )
+    monkeypatch.setattr("ml_pipeline.core.hub.hf_hub_download", fake_hf_hub_download)
     return calls
 
 
-@pytest.mark.parametrize(
-    "error",
-    [
-        LocalEntryNotFoundError("not cached and the Hub is unreachable"),
-        OfflineModeIsEnabled("HF_HUB_OFFLINE is set"),
-        OSError("connection reset"),
-        httpx2.ReadError("connection closed while reading"),
-        httpx2.ProxyError("proxy refused the connection"),
-    ],
-    ids=["not_cached", "offline", "network", "read_error", "proxy_error"],
-)
-def test_failing_hub_download_raises_weights_download_error(monkeypatch, error):
-    """Download failures (huggingface_hub's OSErrors and httpx2's network errors) become
-    WeightsDownloadError, which is not an OSError, so they cannot be mistaken for config errors
-    such as a missing local file."""
+def test_failing_hub_download_raises_weights_download_error(monkeypatch):
+    """A failing Hub download surfaces from resolve_weights as WeightsDownloadError (the error
+    mapping itself is covered in test_hub.py)."""
 
     def failing_hf_hub_download(repo_id, filename, revision=None, **kwargs):
-        raise error
+        raise OSError("connection reset")
 
-    monkeypatch.setattr(
-        "ml_pipeline.models.model.hf_hub_download", failing_hf_hub_download
-    )
-    with pytest.raises(WeightsDownloadError) as excinfo:
+    monkeypatch.setattr("ml_pipeline.core.hub.hf_hub_download", failing_hf_hub_download)
+    with pytest.raises(WeightsDownloadError, match="org/rodent-models"):
         resolve_weights(None, "org/rodent-models", "cls.pt", None)
-    assert excinfo.value.__cause__ is error
-    assert not issubclass(WeightsDownloadError, OSError)
 
 
 @pytest.mark.parametrize("revision", [None, "v1.2"])

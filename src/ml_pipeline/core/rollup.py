@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 import torch
 
-from ml_pipeline.schemas.analysis import Taxon
+from ml_pipeline.core.types import Taxon
 
 
 class _Level(NamedTuple):
@@ -18,20 +18,29 @@ class _Level(NamedTuple):
 
     members: torch.Tensor  # indices of the classes with a node at this level
     node_of_member: torch.Tensor  # the node index of each member
-    taxa: list[Taxon]  # the taxon of each node; nodes are ordered by their lowest class index
+    taxa: list[
+        Taxon
+    ]  # the taxon of each node; nodes are ordered by their lowest class index
 
-    def passing_nodes(self, probabilities: torch.Tensor, threshold: float) -> list[tuple[Taxon, float]]:
+    def passing_nodes(
+        self, probabilities: torch.Tensor, threshold: float
+    ) -> list[tuple[Taxon, float]]:
         """The nodes whose summed probability (float64) is >= threshold, with that sum, descending.
 
         The threshold is `conf_limit` already lowered by the rollup's float tolerance, so a
         reported sum can lie slightly below `conf_limit`.
         """
         sums = probabilities.new_zeros(len(self.taxa), dtype=torch.float64)
-        sums.index_add_(0, self.node_of_member, probabilities[self.members].to(torch.float64))
+        sums.index_add_(
+            0, self.node_of_member, probabilities[self.members].to(torch.float64)
+        )
         kept = torch.nonzero(sums >= threshold).flatten()
         # stable sort: equal sums keep the node order, i.e. that of the nodes' lowest class indices
         kept = kept[torch.argsort(sums[kept], descending=True, stable=True)]
-        return [(self.taxa[node], total) for node, total in zip(kept.tolist(), sums[kept].tolist())]
+        return [
+            (self.taxa[node], total)
+            for node, total in zip(kept.tolist(), sums[kept].tolist())
+        ]
 
 
 class TaxonomyRollup:
@@ -58,9 +67,14 @@ class TaxonomyRollup:
         self._check_gap_free(taxa)
         # Deepest first. There is no species level: the rollup is only needed when no single
         # class passes. The grouping is done once here, so applying it per image is cheap.
-        self._levels = [self._build_level(taxa, depth) for depth in range(self._RANKS.index("genus"), -1, -1)]
+        self._levels = [
+            self._build_level(taxa, depth)
+            for depth in range(self._RANKS.index("genus"), -1, -1)
+        ]
 
-    def apply(self, probabilities: torch.Tensor, conf_limit: float) -> list[tuple[Taxon, float]]:
+    def apply(
+        self, probabilities: torch.Tensor, conf_limit: float
+    ) -> list[tuple[Taxon, float]]:
         """Roll one probability vector up to the deepest level with a confident enough taxon.
 
         Meant for vectors in which no single class reaches `conf_limit`.
@@ -101,7 +115,9 @@ class TaxonomyRollup:
     def _build_level(self, taxa: Sequence[Taxon], depth: int) -> _Level:
         """Group the classes by their rank path down to `self._RANKS[depth]`."""
         ranks = self._RANKS[: depth + 1]
-        nodes: dict[tuple[str | None, ...], int] = {}  # rank path -> node index, in class order
+        nodes: dict[
+            tuple[str | None, ...], int
+        ] = {}  # rank path -> node index, in class order
         members, node_of_member = [], []
         for index, taxon in enumerate(taxa):
             path = tuple(getattr(taxon, rank) for rank in ranks)

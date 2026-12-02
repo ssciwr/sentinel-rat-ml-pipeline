@@ -8,13 +8,9 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
 
-from ml_pipeline.schemas.analysis import Classification, Taxon
-from ml_pipeline.schemas.session import (
-    ClassifierCard,
-    DetectorCard,
-    SessionInfo,
-    SessionRequest,
-)
+from ml_pipeline.api.schemas import SessionRequest
+from ml_pipeline.core.types import Classification, Taxon
+from ml_pipeline.schemas.session import ClassifierCard, DetectorCard, SessionInfo
 
 BROWN_RAT = {
     "kingdom": "Animalia",

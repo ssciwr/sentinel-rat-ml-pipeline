@@ -8,7 +8,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from PIL import Image
 
-from ml_pipeline.schemas.analysis import BoundingBox
+from ml_pipeline.core.types import BoundingBox
 from ml_pipeline.services.images import crop, load_image
 from tests.service_support import write_non_image, write_truncated_jpeg
 

@@ -1,4 +1,4 @@
-"""Errors shared by model artifact loaders."""
+"""Errors shared across the pipeline."""
 
 
 class WeightsDownloadError(Exception):

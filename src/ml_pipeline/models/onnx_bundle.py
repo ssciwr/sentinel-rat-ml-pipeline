@@ -5,9 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal, Self
 
-import httpx2
 import yaml
-from huggingface_hub import hf_hub_download
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -18,8 +16,8 @@ from pydantic import (
     model_validator,
 )
 
-from ml_pipeline.models.artifacts import WeightsDownloadError
-from ml_pipeline.schemas.analysis import ModelInfo, Taxon
+from ml_pipeline.core import hub
+from ml_pipeline.core.types import ModelInfo, Taxon
 
 
 class _ManifestRecord(BaseModel):
@@ -166,17 +164,7 @@ class _BundleSource:
                 raise FileNotFoundError(f"bundle file not found: {candidate}")
             return candidate
 
-        try:
-            # Hub snapshot paths can be symlinks to their immutable cache blobs.
-            return Path(
-                hf_hub_download(
-                    repo_id=self.repo, filename=filename, revision=self.revision
-                )
-            )
-        except (OSError, httpx2.HTTPError) as error:
-            raise WeightsDownloadError(
-                f"cannot download {filename!r} from {self.describe(filename)}: {error}"
-            ) from error
+        return hub.download(self.repo, filename, self.revision)
 
     def describe(self, filename: str) -> str:
         """Name the graph location for the session response."""

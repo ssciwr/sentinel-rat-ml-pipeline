@@ -7,7 +7,7 @@ two integers, so no comparison with `conf_limit` depends on float32 rounding.
 import torch
 from hypothesis import strategies as st
 
-from ml_pipeline.schemas.analysis import Taxon
+from ml_pipeline.core.types import Taxon
 
 # from the top level down
 RANKS = ("kingdom", "phylum", "class_name", "order", "family", "genus", "species")

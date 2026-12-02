@@ -5,7 +5,8 @@ from pathlib import Path
 
 from PIL import Image
 
-from ml_pipeline.schemas.analysis import AnalyzeResponse, Detection, ImageResult
+from ml_pipeline.core.types import Detection
+from ml_pipeline.schemas.analysis import AnalyzeResponse, ImageResult
 from ml_pipeline.services.classification import classify_species
 from ml_pipeline.services.detection import detect_animals
 from ml_pipeline.services.images import crop, load_image
