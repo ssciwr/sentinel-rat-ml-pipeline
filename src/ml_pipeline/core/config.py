@@ -1,7 +1,11 @@
-"""Bases of the model configs: the keys every backend shares, validated once when parsed."""
+"""Model config files and the bases of the model configs: the keys every backend shares,
+validated once when parsed."""
 
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Annotated, Any
 
+import yaml
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from ml_pipeline.core.types import ModelInfo
@@ -77,3 +81,25 @@ class InfoConfig(BaseModel):
             The same values as a `ModelInfo`.
         """
         return ModelInfo(**self.model_dump())
+
+
+def read_config(path: str | Path) -> dict[str, Any]:
+    """Read a model config file.
+
+    Args:
+        path: The YAML config file.
+
+    Returns:
+        Its top-level mapping, including the `type` key.
+
+    Raises:
+        FileNotFoundError: The config file does not exist.
+        UnicodeDecodeError: The file is not UTF-8 text.
+        yaml.YAMLError: The file is not valid YAML.
+        TypeError: The file's top level is not a mapping.
+    """
+    with open(path, encoding="utf-8") as file:
+        config = yaml.safe_load(file)
+    if not isinstance(config, Mapping):
+        raise TypeError(f"config {path} must contain a mapping at the top level")
+    return dict(config)

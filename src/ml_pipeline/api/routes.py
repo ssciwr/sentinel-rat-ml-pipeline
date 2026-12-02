@@ -11,6 +11,7 @@ from ml_pipeline.analysis.pipeline import analyze_images
 from ml_pipeline.analysis.schemas import AnalyzeResponse
 from ml_pipeline.api.schemas import AnalyzeRequest, SessionRequest
 from ml_pipeline.core.errors import WeightsDownloadError
+from ml_pipeline.registry import ModelRegistry
 from ml_pipeline.session.schemas import SessionInfo
 from ml_pipeline.session.session import (
     ConfigSource,
@@ -62,6 +63,7 @@ def _build_session_from(
     return build_session(
         _uploaded_or_env_config(detector_values, "DETECTOR_CONFIG", request),
         _uploaded_or_env_config(classifier_values, "CLASSIFIER_CONFIG", request),
+        ModelRegistry.lookup,
     )
 
 

@@ -1,16 +1,16 @@
 """The session: the running detector and classifier, with the configs they were built from."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
 from ml_pipeline.core.classifier import Classifier
-from ml_pipeline.core.config import ClassifierConfig, DetectorConfig, ModelConfig
+from ml_pipeline.core.config import read_config
 from ml_pipeline.core.detector import Detector
+from ml_pipeline.core.model_type import ModelType
 from ml_pipeline.core.types import CLASSIFIED_LABEL
-from ml_pipeline.models.model import build_model, parse_config, read_config
 from ml_pipeline.session.schemas import ClassifierCard, DetectorCard, SessionInfo
 
 
@@ -83,19 +83,23 @@ class Session:
 
     @classmethod
     def build(
-        cls, detector_config: ConfigSource, classifier_config: ConfigSource
+        cls,
+        detector_config: ConfigSource,
+        classifier_config: ConfigSource,
+        lookup: Callable[[Mapping[str, Any]], ModelType],
     ) -> Self:
         """Build both models.
 
-        Both configs are parsed and their roles checked before either model is loaded, so an
-        invalid or swapped config fails before a possibly large download. The detector is built
-        next and must be able to output the `animal` label (only those detections are
-        classified); this is checked before the classifier is built, so a bad detector fails
-        before the classifier's download.
+        The roles of both types are checked before a backend is imported, and both configs are
+        parsed before either model is loaded, so a swapped or invalid config fails before a
+        possibly large download. The detector is built next and must be able to output the
+        `animal` label (only those detections are classified); this is checked before the
+        classifier is built, so a bad detector fails before the classifier's download.
 
         Args:
             detector_config: Config of the detector.
             classifier_config: Config of the classifier.
+            lookup: Names the model type of a config mapping, e.g. `ModelRegistry.lookup`.
 
         Returns:
             The new session, created now (UTC).
@@ -104,21 +108,28 @@ class Session:
             ValueError: A config is invalid (`pydantic.ValidationError` or an unknown `type`), or
                 the detector's output labels (with `label_map` applied) lack `animal`.
             TypeError: A config names a model of the other kind.
-            ValueError, TypeError, OSError, ImportError, RuntimeError: The weights of a model
-                cannot be loaded (see `ml_pipeline.models.model.build_model`).
+            ValueError, TypeError, OSError, ImportError, RuntimeError: A backend cannot be
+                imported or the weights of a model cannot be loaded (see the model class'
+                `from_config`).
             WeightsDownloadError: Weights could not be downloaded from the Hugging Face Hub.
         """
-        detector_settings = parse_config(detector_config.values)
-        classifier_settings = parse_config(classifier_config.values)
-        _check_role(detector_settings, DetectorConfig, "detector")
-        _check_role(classifier_settings, ClassifierConfig, "classifier")
-        detector = build_model(detector_settings)
+        detector_type = lookup(detector_config.values)
+        classifier_type = lookup(classifier_config.values)
+        _check_role(detector_config, detector_type, Detector, "detector")
+        _check_role(classifier_config, classifier_type, Classifier, "classifier")
+        detector_class = detector_type.load()
+        classifier_class = classifier_type.load()
+        detector_settings = detector_class.Config.model_validate(detector_config.values)
+        classifier_settings = classifier_class.Config.model_validate(
+            classifier_config.values
+        )
+        detector = detector_class.from_config(detector_settings)
         if CLASSIFIED_LABEL not in detector.output_labels:
             raise ValueError(
                 f"the detector must output the {CLASSIFIED_LABEL!r} label, because only those "
                 f"detections are classified; its labels are {detector.output_labels}"
             )
-        classifier = build_model(classifier_settings)
+        classifier = classifier_class.from_config(classifier_settings)
         return cls(
             detector=detector,
             classifier=classifier,
@@ -158,20 +169,30 @@ class Session:
         )
 
 
-def _check_role(config: ModelConfig, role_config: type[ModelConfig], role: str) -> None:
-    """Raise TypeError unless the parsed config is one of the given role."""
-    if not isinstance(config, role_config):
+def _check_role(
+    config: ConfigSource,
+    model_type: ModelType,
+    required: type[Detector] | type[Classifier],
+    role: str,
+) -> None:
+    """Raise TypeError unless the config's model type fills the required role."""
+    if model_type.role is not required:
         raise TypeError(
-            f"the {role} config names a {config.type}, which is not a {role}"
+            f"the {role} config names a {config.values['type']}, which is not a {role}"
         )
 
 
-def build_session(detector: ConfigSource, classifier: ConfigSource) -> Session:
+def build_session(
+    detector: ConfigSource,
+    classifier: ConfigSource,
+    lookup: Callable[[Mapping[str, Any]], ModelType],
+) -> Session:
     """Build a session, turning invalid configs into a `SessionConfigError`.
 
     Args:
         detector: Config of the detector.
         classifier: Config of the classifier.
+        lookup: Names the model type of a config mapping, see `Session.build`.
 
     Returns:
         The new session.
@@ -182,7 +203,7 @@ def build_session(detector: ConfigSource, classifier: ConfigSource) -> Session:
         WeightsDownloadError: Weights could not be downloaded from the Hugging Face Hub.
     """
     try:
-        return Session.build(detector, classifier)
+        return Session.build(detector, classifier, lookup)
     except (OSError, ValueError, TypeError, ImportError, RuntimeError) as error:
         # anticipated: every way a config can be invalid (ValueError, including pydantic's
         # ValidationError, or TypeError) or point at unusable weights, including download
