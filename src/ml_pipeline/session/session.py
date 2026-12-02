@@ -6,9 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
-import yaml
-
-from ml_pipeline.config import settings
+from ml_pipeline.core.types import CLASSIFIED_LABEL
 from ml_pipeline.models.model import (
     ClassifierBase,
     DetectorBase,
@@ -16,7 +14,7 @@ from ml_pipeline.models.model import (
     model_class_of,
     read_config,
 )
-from ml_pipeline.schemas.session import ClassifierCard, DetectorCard, SessionInfo
+from ml_pipeline.session.schemas import ClassifierCard, DetectorCard, SessionInfo
 
 
 class SessionConfigError(Exception):
@@ -24,7 +22,7 @@ class SessionConfigError(Exception):
 
 
 @dataclass(frozen=True)
-class ModelConfig:
+class ConfigSource:
     """A model config mapping and where it came from.
 
     Attributes:
@@ -82,18 +80,20 @@ class Session:
 
     detector: DetectorBase
     classifier: ClassifierBase
-    detector_config: ModelConfig
-    classifier_config: ModelConfig
+    detector_config: ConfigSource
+    classifier_config: ConfigSource
     created_at: datetime
 
     @classmethod
     def build(
-        cls, detector_config: ModelConfig, classifier_config: ModelConfig
+        cls, detector_config: ConfigSource, classifier_config: ConfigSource
     ) -> Self:
         """Build both models.
 
         Both configs' model kinds are checked before either model is loaded, so a swapped config
-        fails before a possibly large download.
+        fails before a possibly large download. The detector is built next and must be able to
+        output the `animal` label (only those detections are classified); this is checked before
+        the classifier is built, so a bad detector fails before the classifier's download.
 
         Args:
             detector_config: Config of the detector.
@@ -103,6 +103,8 @@ class Session:
             The new session, created now (UTC).
 
         Raises:
+            ValueError: The detector's output labels (with `label_map` applied) lack `animal`, or a
+                config is invalid (see below).
             TypeError: A config names a model of the other kind, or has missing/unknown keys.
             ValueError, OSError, ImportError, RuntimeError: A config is invalid or its weights cannot
                 be loaded (see `ml_pipeline.models.model.build_model`).
@@ -110,9 +112,16 @@ class Session:
         """
         _check_kind(detector_config, DetectorBase, "detector")
         _check_kind(classifier_config, ClassifierBase, "classifier")
+        detector = build_model(detector_config.values)
+        if CLASSIFIED_LABEL not in detector.output_labels:
+            raise ValueError(
+                f"the detector must output the {CLASSIFIED_LABEL!r} label, because only those "
+                f"detections are classified; its labels are {detector.output_labels}"
+            )
+        classifier = build_model(classifier_config.values)
         return cls(
-            detector=build_model(detector_config.values),
-            classifier=build_model(classifier_config.values),
+            detector=detector,
+            classifier=classifier,
             detector_config=detector_config,
             classifier_config=classifier_config,
             created_at=datetime.now(UTC),
@@ -149,7 +158,7 @@ class Session:
         )
 
 
-def _check_kind(config: ModelConfig, kind: type, role: str) -> None:
+def _check_kind(config: ConfigSource, kind: type, role: str) -> None:
     """Raise TypeError unless the config's `type` names a model of the given kind."""
     model_class = model_class_of(config.values)
     if not issubclass(model_class, kind):
@@ -158,61 +167,26 @@ def _check_kind(config: ModelConfig, kind: type, role: str) -> None:
         )
 
 
-def build_session(
-    detector_values: Mapping[str, Any] | None = None,
-    classifier_values: Mapping[str, Any] | None = None,
-) -> Session:
-    """Build a session from uploaded configs; a role without one uses its env setting.
+def build_session(detector: ConfigSource, classifier: ConfigSource) -> Session:
+    """Build a session, turning invalid configs into a `SessionConfigError`.
 
     Args:
-        detector_values: Uploaded detector config, or None for `DETECTOR_CONFIG`.
-        classifier_values: Uploaded classifier config, or None for `CLASSIFIER_CONFIG`.
+        detector: Config of the detector.
+        classifier: Config of the classifier.
 
     Returns:
         The new session.
 
     Raises:
-        SessionConfigError: A config is missing (env setting unset) or invalid, or its local
-            weights cannot be loaded; the message names the error.
+        SessionConfigError: A config is invalid, its local weights cannot be loaded, or the
+            detector cannot output `animal`; the message names the error.
         WeightsDownloadError: Weights could not be downloaded from the Hugging Face Hub.
     """
-    detector_config = _uploaded_or_env_config(detector_values, "DETECTOR_CONFIG")
-    classifier_config = _uploaded_or_env_config(classifier_values, "CLASSIFIER_CONFIG")
     try:
-        return Session.build(detector_config, classifier_config)
+        return Session.build(detector, classifier)
     except (OSError, ValueError, TypeError, ImportError, RuntimeError) as error:
         # anticipated: every way a config can be invalid or point at unusable weights, including
         # download failures inside the SpeciesNet SDK (OSErrors), hf_repo for SpeciesNet
         # (NotImplementedError, a RuntimeError). WeightsDownloadError is none of these and
         # passes through for its own handling.
         raise SessionConfigError(f"{type(error).__name__}: {error}") from error
-
-
-def _uploaded_or_env_config(
-    uploaded: Mapping[str, Any] | None, variable: str
-) -> ModelConfig:
-    """The uploaded config of a role, or the config file named by the role's env setting.
-
-    Args:
-        uploaded: The uploaded config, or None.
-        variable: Name of the role's setting (`DETECTOR_CONFIG` / `CLASSIFIER_CONFIG`).
-
-    Raises:
-        SessionConfigError: Nothing was uploaded and the env setting is unset, or its config file
-            cannot be read.
-    """
-    if uploaded is not None:
-        return ModelConfig.from_request(uploaded)
-    path = getattr(settings, variable)
-    if path is None:
-        raise SessionConfigError(
-            f"no model configured: set the {variable} environment variable to a model config file"
-        )
-    try:
-        return ModelConfig.from_file(path)
-    except (OSError, ValueError, TypeError, yaml.YAMLError) as error:
-        # anticipated: the configured file is missing, unreadable, not UTF-8 text (UnicodeDecodeError
-        # is a ValueError) or not a YAML mapping
-        raise SessionConfigError(
-            f"{variable}={path}: {type(error).__name__}: {error}"
-        ) from error

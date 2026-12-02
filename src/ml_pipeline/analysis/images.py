@@ -3,7 +3,7 @@
 import math
 from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageFile, ImageOps
 
 from ml_pipeline.core.types import BoundingBox
 
@@ -12,8 +12,8 @@ def load_image(watch_folder: Path, image_path: str) -> Image.Image:
     """Load an image from the watch folder as RGB, with its EXIF orientation applied.
 
     The RGB conversion decodes the whole file, so files that are not images fail here. Truncated
-    images load as far as they decode: importing the SpeciesNet SDK (done by the model module)
-    sets `PIL.ImageFile.LOAD_TRUNCATED_IMAGES = True` process-wide, and the pipeline accepts that.
+    images load as far as they decode (this function sets `PIL.ImageFile.LOAD_TRUNCATED_IMAGES`
+    process-wide), so a partly written camera-trap image is still analysed.
 
     Args:
         watch_folder: The folder that image paths are relative to.
@@ -29,6 +29,9 @@ def load_image(watch_folder: Path, image_path: str) -> Image.Image:
             (`FileNotFoundError`, `PIL.UnidentifiedImageError`, ...).
         PIL.Image.DecompressionBombError: The image exceeds Pillow's pixel limit.
     """
+    # Pillow raises on truncated files by default; camera-trap images may be cut off while
+    # still being written, so decode what is there. Set here, not relied on from an SDK import.
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
     if "\x00" in image_path:
         raise ValueError("image path must not contain NUL bytes")
     if Path(image_path).is_absolute():

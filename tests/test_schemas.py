@@ -1,4 +1,4 @@
-"""Tests for the request/response schemas (`ml_pipeline.schemas`)."""
+"""Tests for the request/response schemas (`ml_pipeline.session.schemas`)."""
 
 import json
 from datetime import UTC, datetime
@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from ml_pipeline.api.schemas import SessionRequest
 from ml_pipeline.core.types import Classification, Taxon
-from ml_pipeline.schemas.session import ClassifierCard, DetectorCard, SessionInfo
+from ml_pipeline.session.schemas import ClassifierCard, DetectorCard, SessionInfo
 
 BROWN_RAT = {
     "kingdom": "Animalia",

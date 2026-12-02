@@ -134,7 +134,7 @@ def colour_images() -> list[Image.Image]:
 def _open_rgb(path: Path) -> Image.Image:
     """Open an image file as an EXIF-transposed RGB image (the service's job in production).
 
-    Same steps as `ml_pipeline.services.images.load_image`, kept here on purpose so the model
+    Same steps as `ml_pipeline.analysis.images.load_image`, kept here on purpose so the model
     tests do not depend on the service layer.
     """
     with Image.open(path) as image:

@@ -5,27 +5,26 @@ from pathlib import Path
 
 from PIL import Image
 
-from ml_pipeline.core.types import Detection
-from ml_pipeline.schemas.analysis import AnalyzeResponse, ImageResult
-from ml_pipeline.services.classification import classify_species
-from ml_pipeline.services.detection import detect_animals
-from ml_pipeline.services.images import crop, load_image
-from ml_pipeline.services.session import Session
+from ml_pipeline.analysis.images import crop, load_image
+from ml_pipeline.analysis.schemas import AnalyzeResponse, ImageResult
+from ml_pipeline.core.types import CLASSIFIED_LABEL, Detection
+from ml_pipeline.models.model import ClassifierBase, DetectorBase
 
 logger = logging.getLogger(__name__)
 
-# only detections of this class are passed to species classification
-CLASSIFIED_CLASS = "animal"
-
 
 def analyze_images(
-    image_paths: list[str], session: Session, watch_folder: Path
+    image_paths: list[str],
+    detector: DetectorBase,
+    classifier: ClassifierBase,
+    watch_folder: Path,
 ) -> AnalyzeResponse:
     """Analyse each image: detect objects, then classify the species of every animal.
 
     Args:
         image_paths: Image paths relative to the watch folder.
-        session: The session whose detector and classifier run.
+        detector: The detector to run on each image.
+        classifier: The classifier to run on each animal crop.
         watch_folder: The folder that image paths are relative to.
 
     Returns:
@@ -44,20 +43,22 @@ def analyze_images(
         results.append(
             ImageResult(
                 image_path=image_path,
-                detection_model=session.detector.info,
-                classification_model=session.classifier.info,
-                detections=_detect_and_classify(image, session),
+                detection_model=detector.info,
+                classification_model=classifier.info,
+                detections=_detect_and_classify(image, detector, classifier),
             )
         )
     return AnalyzeResponse(results=results)
 
 
-def _detect_and_classify(image: Image.Image, session: Session) -> list[Detection]:
+def _detect_and_classify(
+    image: Image.Image, detector: DetectorBase, classifier: ClassifierBase
+) -> list[Detection]:
     """Detect objects in a loaded image and classify the crop of each animal detection."""
-    detections = detect_animals(session.detector, image)
+    _, detections = detector.predict(image)
     for detection in detections:
-        if detection.detected_class == CLASSIFIED_CLASS:
-            detection.classifications = classify_species(
-                session.classifier, crop(image, detection.bbox)
+        if detection.detected_class == CLASSIFIED_LABEL:
+            _, detection.classifications = classifier.predict(
+                crop(image, detection.bbox)
             )
     return detections

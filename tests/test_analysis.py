@@ -1,4 +1,4 @@
-"""Tests for the detection, classification and analysis services, run with tiny real models.
+"""Tests for the analysis pipeline (`ml_pipeline.analysis.pipeline`), run with tiny real models.
 
 The `service_session` fixture (tests/conftest.py) runs the tiny-model configs of
 tests/service_support.py: a detector with a fixed `animal` box (left half) and `human` box
@@ -12,17 +12,14 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from PIL import Image
 
-from ml_pipeline.core.types import Classification, Detection, ModelInfo
-from ml_pipeline.schemas.analysis import AnalyzeResponse
-from ml_pipeline.services.analysis import analyze_images
-from ml_pipeline.services.classification import classify_species
-from ml_pipeline.services.detection import detect_animals
-from ml_pipeline.services.session import ModelConfig, Session
+from ml_pipeline.analysis.pipeline import analyze_images
+from ml_pipeline.analysis.schemas import AnalyzeResponse
+from ml_pipeline.core.types import ModelInfo
+from ml_pipeline.session.session import ConfigSource, Session
 from tests.service_support import (
     ANIMAL_BOX,
     CLASSIFIER_INFO,
     DETECTOR_INFO,
-    HUMAN_BOX,
     RED_TAXON,
     write_broken_detector_config,
     write_non_image,
@@ -38,33 +35,6 @@ def two_colour_image(watch_folder) -> str:
     return "two_colour.png"
 
 
-# -------------------------------------------------------------- detection / classification
-
-
-def test_detect_animals_returns_the_detectors_labelled_detections(service_session):
-    """The given detector's detections, sorted, labelled and not yet classified."""
-    detections = detect_animals(
-        service_session.detector, Image.new("RGB", (16, 8), (0, 255, 0))
-    )
-
-    assert [d.detected_class for d in detections] == ["animal", "human"]
-    assert [d.confidence for d in detections] == pytest.approx([0.9, 0.8])
-    assert [d.bbox.model_dump() for d in detections] == [ANIMAL_BOX, HUMAN_BOX]
-    assert all(isinstance(d, Detection) and d.classifications == [] for d in detections)
-
-
-def test_classify_species_returns_the_classifiers_classifications(service_session):
-    """A red crop is classified as the red taxon, with its configured taxonomy."""
-    classifications = classify_species(
-        service_session.classifier, Image.new("RGB", (6, 6), (255, 0, 0))
-    )
-
-    assert len(classifications) == 1
-    assert isinstance(classifications[0], Classification)
-    assert classifications[0].model_dump(include=set(RED_TAXON)) == RED_TAXON
-    assert classifications[0].confidence > 0.99
-
-
 # ------------------------------------------------------------------------ analyze_images
 
 
@@ -73,7 +43,12 @@ def test_only_animal_detections_are_classified_from_their_crop(
 ):
     """The animal box (red half) is cropped and classified as the red taxon only; a crop of
     the wrong region or the whole image would also give blue. The human box keeps []."""
-    response = analyze_images([two_colour_image], service_session, watch_folder)
+    response = analyze_images(
+        [two_colour_image],
+        service_session.detector,
+        service_session.classifier,
+        watch_folder,
+    )
 
     assert isinstance(response, AnalyzeResponse)
     (result,) = response.results
@@ -95,7 +70,9 @@ def test_results_follow_request_order_with_model_info(service_session, watch_fol
     write_two_colour_image(watch_folder / "sub" / "second.jpg")
     paths = ["sub/second.jpg", "first.png", "./sub/second.jpg", "sub/second.jpg"]
 
-    response = analyze_images(paths, service_session, watch_folder)
+    response = analyze_images(
+        paths, service_session.detector, service_session.classifier, watch_folder
+    )
 
     assert [r.image_path for r in response.results] == paths
     for result in response.results:
@@ -113,7 +90,10 @@ def test_decompression_bomb_is_skipped(
     monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 300)
 
     response = analyze_images(
-        ["bomb.png", two_colour_image], service_session, watch_folder
+        ["bomb.png", two_colour_image],
+        service_session.detector,
+        service_session.classifier,
+        watch_folder,
     )
 
     assert [r.image_path for r in response.results] == [two_colour_image]
@@ -143,7 +123,9 @@ def test_results_hold_exactly_the_readable_images_in_request_order(
     write_two_colour_image(watch_folder / "other" / "good.jpg")
     write_non_image(watch_folder / "notes.jpg")
 
-    response = analyze_images(names, service_session, watch_folder)
+    response = analyze_images(
+        names, service_session.detector, service_session.classifier, watch_folder
+    )
 
     assert [r.image_path for r in response.results] == [
         n for n in names if n.endswith(("good.png", "good.jpg"))
@@ -164,7 +146,12 @@ def test_paths_outside_the_watch_folder_are_skipped(
     escaping = data.draw(st.lists(escaping_paths, min_size=1, max_size=3))
     write_two_colour_image(watch_folder / "good.png")
 
-    response = analyze_images([*escaping, "good.png"], service_session, watch_folder)
+    response = analyze_images(
+        [*escaping, "good.png"],
+        service_session.detector,
+        service_session.classifier,
+        watch_folder,
+    )
 
     assert [r.image_path for r in response.results] == ["good.png"]
 
@@ -177,10 +164,15 @@ def test_each_skipped_image_is_logged_as_an_error(
     absolute = str(watch_folder / "notes.jpg")
     skipped = ["missing.jpg", "notes.jpg", absolute, "../outside.png"]
 
-    with caplog.at_level(logging.ERROR, logger="ml_pipeline.services.analysis"):
-        analyze_images([two_colour_image, *skipped], service_session, watch_folder)
+    with caplog.at_level(logging.ERROR, logger="ml_pipeline.analysis.pipeline"):
+        analyze_images(
+            [two_colour_image, *skipped],
+            service_session.detector,
+            service_session.classifier,
+            watch_folder,
+        )
 
-    records = [r for r in caplog.records if r.name == "ml_pipeline.services.analysis"]
+    records = [r for r in caplog.records if r.name == "ml_pipeline.analysis.pipeline"]
     assert [r.levelno for r in records] == [logging.ERROR] * len(skipped)
     for record, path in zip(records, skipped):
         message = record.getMessage()
@@ -190,7 +182,12 @@ def test_each_skipped_image_is_logged_as_an_error(
 
 def test_no_readable_image_gives_empty_results(service_session, watch_folder):
     """If no image loads, the response is complete but empty."""
-    response = analyze_images(["a.jpg", "b.jpg"], service_session, watch_folder)
+    response = analyze_images(
+        ["a.jpg", "b.jpg"],
+        service_session.detector,
+        service_session.classifier,
+        watch_folder,
+    )
     assert response.results == []
 
 
@@ -198,7 +195,12 @@ def test_truncated_image_is_analysed(service_session, watch_folder):
     """A truncated JPEG is analysed as far as it decodes."""
     write_truncated_jpeg(watch_folder / "truncated.jpg")
 
-    (result,) = analyze_images(["truncated.jpg"], service_session, watch_folder).results
+    (result,) = analyze_images(
+        ["truncated.jpg"],
+        service_session.detector,
+        service_session.classifier,
+        watch_folder,
+    ).results
 
     assert [d.detected_class for d in result.detections] == ["animal", "human"]
 
@@ -210,8 +212,10 @@ def test_model_errors_are_not_turned_into_skips(
     fault and propagates (the API answers 500)."""
     _, classifier_config = service_configs
     session = Session.build(
-        ModelConfig.from_file(write_broken_detector_config(tmp_path)),
-        ModelConfig.from_file(classifier_config),
+        ConfigSource.from_file(write_broken_detector_config(tmp_path)),
+        ConfigSource.from_file(classifier_config),
     )
     with pytest.raises(ValueError):
-        analyze_images([two_colour_image], session, watch_folder)
+        analyze_images(
+            [two_colour_image], session.detector, session.classifier, watch_folder
+        )

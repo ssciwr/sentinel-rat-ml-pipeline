@@ -37,7 +37,10 @@ def write_bundle(
     """
     directory.mkdir()
     input_shape = [1, 3, 2, 2]
-    graph_shape = [f"dynamic_{axis}" if size is None else size for axis, size in enumerate(output_shape)]
+    graph_shape = [
+        f"dynamic_{axis}" if size is None else size
+        for axis, size in enumerate(output_shape)
+    ]
     graph = helper.make_graph(
         nodes,
         role,
@@ -45,7 +48,9 @@ def write_bundle(
         [helper.make_tensor_value_info("output0", TensorProto.FLOAT, graph_shape)],
         initializers,
     )
-    model = helper.make_model(graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)])
+    model = helper.make_model(
+        graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)]
+    )
     onnx.checker.check_model(model)
     onnx.save_model(model, directory / "model.onnx")
 
@@ -53,7 +58,11 @@ def write_bundle(
         preprocessing = [
             {"name": "PILToTensor"},
             {"name": "ToDtype", "args": ["float32"], "kwargs": {"scale": True}},
-            {"name": "Resize", "args": [[2, 2]], "kwargs": {"interpolation": "nearest", "antialias": False}},
+            {
+                "name": "Resize",
+                "args": [[2, 2]],
+                "kwargs": {"interpolation": "nearest", "antialias": False},
+            },
         ]
     manifest = {
         "schema_version": 1,
@@ -62,12 +71,19 @@ def write_bundle(
         "model_file": "model.onnx",
         "opsets": {"ai.onnx": 18},
         "input": {"name": "images", "dtype": "float32", "shape": input_shape},
-        "output": {"name": "output0", "dtype": "float32", "shape": output_shape, "score_semantics": "probabilities"},
+        "output": {
+            "name": "output0",
+            "dtype": "float32",
+            "shape": output_shape,
+            "score_semantics": "probabilities",
+        },
         "classes": classes,
         "preprocessing": preprocessing,
     }
     (directory / "config.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
-    (directory / "README.md").write_text("# Fixture model\n\nIntended for tests only.\n", encoding="utf-8")
+    (directory / "README.md").write_text(
+        "# Fixture model\n\nIntended for tests only.\n", encoding="utf-8"
+    )
     return directory
 
 
@@ -92,7 +108,9 @@ def write_constant_bundle(directory: Path, *, output: Any, **kwargs: Any) -> Pat
     )
 
 
-def write_colour_classifier(directory: Path, *, info: dict[str, str], classes: list[dict[str, str]]) -> Path:
+def write_colour_classifier(
+    directory: Path, *, info: dict[str, str], classes: list[dict[str, str]]
+) -> Path:
     """Create a classifier whose highest probability corresponds to the dominant RGB channel.
 
     Args:
@@ -104,7 +122,9 @@ def write_colour_classifier(directory: Path, *, info: dict[str, str], classes: l
         Directory containing the generated bundle.
     """
     nodes = [
-        helper.make_node("ReduceMean", ["images", "spatial_axes"], ["mean_rgb"], keepdims=0),
+        helper.make_node(
+            "ReduceMean", ["images", "spatial_axes"], ["mean_rgb"], keepdims=0
+        ),
         helper.make_node("Mul", ["mean_rgb", "sharpness"], ["logits"]),
         helper.make_node("Softmax", ["logits"], ["output0"], axis=1),
     ]

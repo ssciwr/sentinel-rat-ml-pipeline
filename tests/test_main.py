@@ -9,8 +9,9 @@ import yaml
 from fastapi.testclient import TestClient
 from huggingface_hub import constants as hub_constants
 
-from ml_pipeline.config import settings
-from ml_pipeline.main import app
+import ml_pipeline.main
+from ml_pipeline.config import Settings
+from ml_pipeline.main import create_app, main
 from tests import tiny_models
 from tests.service_support import (
     ANIMAL_BOX,
@@ -28,25 +29,30 @@ CONFIGS_DIR = Path(__file__).parents[1] / "configs"
 
 
 def _fresh_client(
-    monkeypatch, detector_config: Path | None, classifier_config: Path | None
+    detector_config: Path | None,
+    classifier_config: Path | None,
+    watch_folder: Path = Path("/data/images"),
 ) -> TestClient:
-    """A test client of the app without a session, with the given env settings."""
-    monkeypatch.setattr(settings, "DETECTOR_CONFIG", detector_config)
-    monkeypatch.setattr(settings, "CLASSIFIER_CONFIG", classifier_config)
-    monkeypatch.setattr(app.state, "session", None)
-    return TestClient(app)
+    """A test client of a new app without a session, with the given env settings."""
+    settings = Settings(
+        _env_file=None,
+        DETECTOR_CONFIG=detector_config,
+        CLASSIFIER_CONFIG=classifier_config,
+        WATCH_FOLDER_DOCKER=watch_folder,
+    )
+    return TestClient(create_app(settings))
 
 
 @pytest.fixture
-def client(monkeypatch, service_configs) -> TestClient:
-    """A test client of the app without a session, whose env settings name the tiny-model configs."""
-    return _fresh_client(monkeypatch, *service_configs)
+def client(service_configs) -> TestClient:
+    """A test client of an app without a session, whose env settings name the tiny-model configs."""
+    return _fresh_client(*service_configs)
 
 
 @pytest.fixture
-def served_images(watch_folder, monkeypatch) -> Path:
+def served_images(client, watch_folder) -> Path:
     """The watch folder the API reads image paths from (the setting is read at request time)."""
-    monkeypatch.setattr(settings, "WATCH_FOLDER_DOCKER", watch_folder)
+    client.app.state.settings.WATCH_FOLDER_DOCKER = watch_folder
     return watch_folder
 
 
@@ -181,10 +187,10 @@ def test_analyze_uses_the_current_session(
     client, service_configs, served_images
 ) -> None:
     """After a new session with a relabelling detector, /analyze runs the new models: the
-    renamed `animal` boxes are no longer classified."""
+    `human` box is now `person`, and the `animal` box is still classified."""
     detector_config, _ = service_configs
     image = write_two_colour_image(served_images / "image.png").name
-    uploaded = config_values(detector_config) | {"label_map": {"animal": "critter"}}
+    uploaded = config_values(detector_config) | {"label_map": {"human": "person"}}
 
     assert (
         client.post("/api/v1/session", json={"detector": uploaded}).status_code == 200
@@ -193,8 +199,44 @@ def test_analyze_uses_the_current_session(
         "results"
     ]
 
-    assert [d["detected_class"] for d in result["detections"]] == ["critter", "human"]
-    assert all(d["classifications"] == [] for d in result["detections"])
+    animal, person = result["detections"]
+    assert [animal["detected_class"], person["detected_class"]] == ["animal", "person"]
+    assert animal["classifications"]
+    assert person["classifications"] == []
+
+
+def test_apps_read_only_their_own_watch_folder(service_configs, tmp_path) -> None:
+    """Two apps with different watch folders do not share settings: an image that exists only
+    in folder A is analysed by app A and left out by app B."""
+    folder_a, folder_b = tmp_path / "a", tmp_path / "b"
+    folder_a.mkdir()
+    folder_b.mkdir()
+    write_two_colour_image(folder_a / "only_in_a.png")
+    client_a = _fresh_client(*service_configs, folder_a)
+    client_b = _fresh_client(*service_configs, folder_b)
+    request = {"image_paths": ["only_in_a.png"]}
+
+    results_a = client_a.post("/api/v1/analyze", json=request).json()["results"]
+    results_b = client_b.post("/api/v1/analyze", json=request).json()["results"]
+
+    assert len(results_a) == 1
+    assert results_b == []
+
+
+def test_main_serves_the_module_app_on_its_configured_port(monkeypatch) -> None:
+    """`main()` runs uvicorn with the module-level app, on that app's port."""
+    app = create_app(Settings(_env_file=None, ML_PIPELINE_PORT=8123))
+    monkeypatch.setattr(ml_pipeline.main, "app", app)
+    calls = []
+    monkeypatch.setattr(
+        "uvicorn.run", lambda *args, **kwargs: calls.append((args, kwargs))
+    )
+
+    main()
+
+    ((args, kwargs),) = calls
+    assert args == (app,)
+    assert kwargs["port"] == 8123
 
 
 # ------------------------------------------------------------------------------- session
@@ -228,9 +270,7 @@ def test_get_session_builds_it_from_the_env_settings_once(
 
 
 @pytest.fixture
-def editable_configs(
-    client, monkeypatch, service_configs, tmp_path
-) -> tuple[Path, Path]:
+def editable_configs(client, service_configs, tmp_path) -> tuple[Path, Path]:
     """Copies of the tiny-model configs that the env settings point to, so tests can edit them.
 
     Depends on `client`, so it always runs after `client` has set the env settings it overrides.
@@ -238,8 +278,8 @@ def editable_configs(
     copies = tuple(
         Path(shutil.copy(config, tmp_path / config.name)) for config in service_configs
     )
-    monkeypatch.setattr(settings, "DETECTOR_CONFIG", copies[0])
-    monkeypatch.setattr(settings, "CLASSIFIER_CONFIG", copies[1])
+    client.app.state.settings.DETECTOR_CONFIG = copies[0]
+    client.app.state.settings.CLASSIFIER_CONFIG = copies[1]
     return copies
 
 
@@ -292,11 +332,9 @@ def test_post_session_with_uploaded_config_switches_that_model(
     assert classifier_card["info"]["name"] == "edited-classifier"
 
 
-def test_post_session_with_both_configs_needs_no_env(
-    monkeypatch, service_configs
-) -> None:
+def test_post_session_with_both_configs_needs_no_env(service_configs) -> None:
     """With both configs uploaded, the env settings are not needed, even without a session yet."""
-    client = _fresh_client(monkeypatch, None, None)
+    client = _fresh_client(None, None)
     detector_config, classifier_config = service_configs
 
     response = client.post(
@@ -408,6 +446,22 @@ def test_post_session_with_invalid_config_is_rejected_and_keeps_the_old_session(
     assert client.get("/api/v1/session").json() == old
 
 
+def test_post_session_with_detector_that_renames_animal_is_rejected(
+    client, service_configs
+) -> None:
+    """Only `animal` detections are classified, so a detector without that label gives 422
+    naming it; the running session stays."""
+    detector_config, _ = service_configs
+    old = client.get("/api/v1/session").json()
+    uploaded = config_values(detector_config) | {"label_map": {"animal": "critter"}}
+
+    response = client.post("/api/v1/session", json={"detector": uploaded})
+
+    assert response.status_code == 422
+    assert "animal" in response.json()["detail"]
+    assert client.get("/api/v1/session").json() == old
+
+
 def test_post_session_with_gapped_classifier_taxonomy_is_rejected(
     client, service_configs, tmp_path
 ) -> None:
@@ -446,12 +500,12 @@ def test_post_session_with_unknown_role_is_rejected(client, service_configs) -> 
 
 
 def test_post_session_with_unset_env_for_an_omitted_role_is_rejected(
-    client, service_configs, monkeypatch
+    client, service_configs
 ) -> None:
     """A role without an uploaded config needs its env setting; otherwise 422 naming it."""
     detector_config, _ = service_configs
     old = client.get("/api/v1/session").json()
-    monkeypatch.setattr(settings, "CLASSIFIER_CONFIG", None)
+    client.app.state.settings.CLASSIFIER_CONFIG = None
 
     response = client.post(
         "/api/v1/session", json={"detector": config_values(detector_config)}
@@ -481,26 +535,25 @@ def test_post_session_with_failing_hub_download_is_rejected(
 
 @pytest.mark.parametrize("variable", ["DETECTOR_CONFIG", "CLASSIFIER_CONFIG"])
 def test_get_session_without_env_setting_is_unavailable_until_set(
-    client, monkeypatch, variable
+    client, variable
 ) -> None:
     """Without a session and an env setting, GET /session answers 503 naming the variable;
     once it is set, the next request builds the session."""
-    configured = getattr(settings, variable)
-    monkeypatch.setattr(settings, variable, None)
+    env_settings = client.app.state.settings
+    configured = getattr(env_settings, variable)
+    setattr(env_settings, variable, None)
 
     response = client.get("/api/v1/session")
     assert response.status_code == 503
     assert variable in response.json()["detail"]
 
-    monkeypatch.setattr(settings, variable, configured)
+    setattr(env_settings, variable, configured)
     assert client.get("/api/v1/session").status_code == 200
 
 
-def test_analyze_without_env_setting_is_unavailable(
-    client, monkeypatch, served_images
-) -> None:
+def test_analyze_without_env_setting_is_unavailable(client, served_images) -> None:
     """/analyze needs the session, too: without a classifier setting it answers 503."""
-    monkeypatch.setattr(settings, "CLASSIFIER_CONFIG", None)
+    client.app.state.settings.CLASSIFIER_CONFIG = None
     image = write_two_colour_image(served_images / "image.png").name
 
     response = client.post("/api/v1/analyze", json={"image_paths": [image]})
@@ -510,7 +563,7 @@ def test_analyze_without_env_setting_is_unavailable(
 
 
 def test_lazy_session_with_failing_hub_download_is_unavailable_until_it_works(
-    client, service_configs, monkeypatch, tmp_path, offline_hub
+    client, service_configs, tmp_path, offline_hub
 ) -> None:
     """An env config whose Hub download fails makes the lazy build answer 503; once the
     download works, the next request builds the session."""
@@ -518,7 +571,7 @@ def test_lazy_session_with_failing_hub_download_is_unavailable_until_it_works(
     values = _hub_classifier_values(classifier_config)
     hub_config = tmp_path / "hub_classifier.yaml"
     hub_config.write_text(yaml.safe_dump(values))
-    monkeypatch.setattr(settings, "CLASSIFIER_CONFIG", hub_config)
+    client.app.state.settings.CLASSIFIER_CONFIG = hub_config
     response = client.get("/api/v1/session")
     assert response.status_code == 503
     assert "org/rodent-models" in response.json()["detail"]
@@ -528,7 +581,7 @@ def test_lazy_session_with_failing_hub_download_is_unavailable_until_it_works(
 
 
 def test_config_file_that_is_not_utf8_is_unavailable_or_rejected(
-    client, service_configs, monkeypatch, tmp_path
+    client, service_configs, tmp_path
 ):
     """A config file in another encoding (here Latin-1 with an umlaut) cannot be read: the lazy
     build answers 503, and POST without a body (re-reading env) answers 422."""
@@ -539,7 +592,7 @@ def test_config_file_that_is_not_utf8_is_unavailable_or_rejected(
         .replace("OnnxDetector", "ÓnnxDetector")
         .encode("latin-1")
     )
-    monkeypatch.setattr(settings, "DETECTOR_CONFIG", latin1_config)
+    client.app.state.settings.DETECTOR_CONFIG = latin1_config
 
     lazy = client.get("/api/v1/session")
     rebuilt = client.post("/api/v1/session")
@@ -549,11 +602,9 @@ def test_config_file_that_is_not_utf8_is_unavailable_or_rejected(
     assert rebuilt.status_code == 422
 
 
-def test_lazy_session_with_missing_config_file_is_unavailable(
-    client, monkeypatch, tmp_path
-) -> None:
+def test_lazy_session_with_missing_config_file_is_unavailable(client, tmp_path) -> None:
     """A configured config file that does not exist makes the lazy build fail with 503."""
-    monkeypatch.setattr(settings, "DETECTOR_CONFIG", tmp_path / "missing.yaml")
+    client.app.state.settings.DETECTOR_CONFIG = tmp_path / "missing.yaml"
     response = client.get("/api/v1/session")
     assert response.status_code == 503
     assert response.json()["detail"]
@@ -563,17 +614,16 @@ def test_lazy_session_with_missing_config_file_is_unavailable(
 
 
 @pytest.mark.speciesnet_integration
-def test_speciesnet_baseline_classifies_a_rodent(monkeypatch) -> None:
+def test_speciesnet_baseline_classifies_a_rodent() -> None:
     """The shipped baseline configs (SpeciesNet v4.0.3b detector, v4.0.3a crop classifier)
     find the rodent and classify it as a rodent. Run with RUN_SPECIESNET_INTEGRATION=1."""
     if os.environ.get("RUN_SPECIESNET_INTEGRATION") != "1":
         pytest.skip("Set RUN_SPECIESNET_INTEGRATION=1 to run real SpeciesNet inference")
     client = _fresh_client(
-        monkeypatch,
         CONFIGS_DIR / "speciesnet_detector.yaml",
         CONFIGS_DIR / "speciesnet_classifier.yaml",
+        Path(__file__).parent / "data",
     )
-    monkeypatch.setattr(settings, "WATCH_FOLDER_DOCKER", Path(__file__).parent / "data")
 
     response = client.post("/api/v1/analyze", json={"image_paths": ["rodent.jpg"]})
 

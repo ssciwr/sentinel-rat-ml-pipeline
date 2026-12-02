@@ -1,4 +1,4 @@
-"""Tests for image loading and cropping in the services (`ml_pipeline.services.images`)."""
+"""Tests for image loading and cropping (`ml_pipeline.analysis.images`)."""
 
 import math
 
@@ -6,10 +6,10 @@ import numpy as np
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from PIL import Image
+from PIL import Image, ImageFile
 
+from ml_pipeline.analysis.images import crop, load_image
 from ml_pipeline.core.types import BoundingBox
-from ml_pipeline.services.images import crop, load_image
 from tests.service_support import write_non_image, write_truncated_jpeg
 
 PROPERTY_SETTINGS = settings(deadline=None, max_examples=100)
@@ -99,11 +99,10 @@ def test_load_image_decompression_bomb_raises(watch_folder, monkeypatch):
         load_image(watch_folder, "bomb.png")
 
 
-def test_load_image_accepts_truncated_jpeg(watch_folder):
-    """Truncated images load at their full size (the SpeciesNet SDK enables this in Pillow
-    process-wide), so a partly written camera-trap image is still analysed."""
-    import ml_pipeline.models.model  # noqa: F401  (imports the SDK, as the running service does)
-
+def test_load_image_accepts_truncated_jpeg(watch_folder, monkeypatch):
+    """Truncated images load at their full size, even if Pillow's process-wide flag is off
+    (`load_image` enables it itself), so a partly written camera-trap image is still analysed."""
+    monkeypatch.setattr(ImageFile, "LOAD_TRUNCATED_IMAGES", False)
     write_truncated_jpeg(watch_folder / "truncated.jpg")
     image = load_image(watch_folder, "truncated.jpg")
     assert image.size == (64, 48)

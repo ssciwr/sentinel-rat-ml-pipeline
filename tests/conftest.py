@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from hypothesis import strategies as st
 
-from ml_pipeline.services.session import ModelConfig, Session
+from ml_pipeline.session.session import ConfigSource, Session
 from tests.service_support import write_service_configs, write_two_colour_image
 
 
@@ -20,7 +20,8 @@ def service_session(service_configs) -> Session:
     """A session running the tiny service models, built from their config files."""
     detector_config, classifier_config = service_configs
     return Session.build(
-        ModelConfig.from_file(detector_config), ModelConfig.from_file(classifier_config)
+        ConfigSource.from_file(detector_config),
+        ConfigSource.from_file(classifier_config),
     )
 
 

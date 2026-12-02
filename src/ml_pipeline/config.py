@@ -16,6 +16,3 @@ class Settings(BaseSettings):
     CLASSIFIER_CONFIG: Path | None = None
     # read-only mount; image paths in requests are relative to it
     WATCH_FOLDER_DOCKER: Path = Path("/data/images")
-
-
-settings = Settings()

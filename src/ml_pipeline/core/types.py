@@ -1,6 +1,10 @@
-"""Domain types shared by the models, services and API schemas."""
+"""Domain types shared by the models, the features and the API."""
 
 from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator
+
+# only detections with this label are passed to species classification; a session's
+# detector must be able to output it
+CLASSIFIED_LABEL = "animal"
 
 
 class ModelInfo(BaseModel):

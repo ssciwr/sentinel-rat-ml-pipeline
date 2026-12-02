@@ -1,14 +1,21 @@
-"""Tests for the session (`ml_pipeline.services.session`), run with the tiny service models."""
+"""Tests for the session (`ml_pipeline.session.session`), run with the tiny service models."""
 
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
 from ml_pipeline.core.types import ModelInfo
 from ml_pipeline.models.model import OnnxClassifier, OnnxDetector
-from ml_pipeline.schemas.session import ClassifierCard, DetectorCard, SessionInfo
-from ml_pipeline.services.session import ModelConfig, Session
+from ml_pipeline.session.schemas import ClassifierCard, DetectorCard, SessionInfo
+from ml_pipeline.session.session import (
+    ConfigSource,
+    Session,
+    SessionConfigError,
+    build_session,
+)
 from tests.service_support import (
     CLASSIFIER_INFO,
     COLOUR_TAXA,
@@ -18,27 +25,27 @@ from tests.service_support import (
 )
 
 
-def test_model_config_from_file_keeps_values_and_path(service_configs):
+def test_config_source_from_file_keeps_values_and_path(service_configs):
     """A config read from a file keeps its parsed mapping and names the file as its source."""
     detector_config, _ = service_configs
-    config = ModelConfig.from_file(detector_config)
+    config = ConfigSource.from_file(detector_config)
     assert config.values == config_values(detector_config)
     assert config.source == str(detector_config)
 
 
-def test_model_config_from_request_keeps_values(service_configs):
+def test_config_source_from_request_keeps_values(service_configs):
     """An uploaded config keeps its mapping; its source is the request."""
     detector_config, _ = service_configs
     values = config_values(detector_config)
-    config = ModelConfig.from_request(values)
+    config = ConfigSource.from_request(values)
     assert config.values == values
     assert config.source == "request"
 
 
-def test_model_config_from_missing_file_raises(tmp_path):
+def test_config_source_from_missing_file_raises(tmp_path):
     """A missing config file is a FileNotFoundError."""
     with pytest.raises(FileNotFoundError):
-        ModelConfig.from_file(tmp_path / "missing.yaml")
+        ConfigSource.from_file(tmp_path / "missing.yaml")
 
 
 def test_session_holds_models_and_configs(service_session, service_configs):
@@ -70,8 +77,8 @@ def test_session_rejects_a_model_of_the_wrong_kind(
     paths = dict(zip(["detector", "classifier"], service_configs))
     with pytest.raises(TypeError):
         Session.build(
-            ModelConfig.from_file(paths[detector_role]),
-            ModelConfig.from_file(paths[classifier_role]),
+            ConfigSource.from_file(paths[detector_role]),
+            ConfigSource.from_file(paths[classifier_role]),
         )
 
 
@@ -83,8 +90,8 @@ def test_wrong_kind_is_rejected_before_any_model_is_loaded(service_configs, tmp_
     detector_values = classifier_values | {"bundle_path": str(tmp_path / "missing")}
     with pytest.raises(TypeError):
         Session.build(
-            ModelConfig.from_request(detector_values),
-            ModelConfig.from_request(classifier_values),
+            ConfigSource.from_request(detector_values),
+            ConfigSource.from_request(classifier_values),
         )
 
 
@@ -131,7 +138,7 @@ def test_detector_card_shows_labels_after_label_map(service_configs):
     values = config_values(detector_config) | {"label_map": {"human": "person"}}
 
     session = Session.build(
-        ModelConfig.from_request(values), ModelConfig.from_file(classifier_config)
+        ConfigSource.from_request(values), ConfigSource.from_file(classifier_config)
     )
 
     detector_card = session.info().models[0]
@@ -145,7 +152,51 @@ def test_detector_card_lists_merged_labels_once(service_configs):
     values = config_values(detector_config) | {"label_map": {"human": "animal"}}
 
     session = Session.build(
-        ModelConfig.from_request(values), ModelConfig.from_file(classifier_config)
+        ConfigSource.from_request(values), ConfigSource.from_file(classifier_config)
     )
 
     assert session.info().models[0].labels == ["animal"]
+
+
+def _renaming_detector_values(detector_config, new_name: str) -> dict:
+    """The detector config with its `animal` label renamed to `new_name`."""
+    return config_values(detector_config) | {"label_map": {"animal": new_name}}
+
+
+@settings(
+    deadline=None,
+    max_examples=15,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(new_name=st.text(min_size=1).filter(lambda name: name != "animal"))
+def test_detector_that_renames_animal_is_rejected(service_configs, new_name):
+    """Only `animal` detections are classified, so a detector whose output labels lack
+    `animal` is a SessionConfigError naming it, whatever the new label is."""
+    detector_config, classifier_config = service_configs
+
+    with pytest.raises(SessionConfigError, match="animal"):
+        build_session(
+            ConfigSource.from_request(
+                _renaming_detector_values(detector_config, new_name)
+            ),
+            ConfigSource.from_file(classifier_config),
+        )
+
+
+def test_animal_check_runs_before_the_classifier_is_loaded(service_configs):
+    """With a detector that renames `animal` and a classifier whose weights are missing, the
+    error is the `animal` one, not the missing file."""
+    detector_config, classifier_config = service_configs
+    classifier_values = config_values(classifier_config) | {
+        "bundle_path": "/nonexistent/classifier_bundle"
+    }
+
+    with pytest.raises(SessionConfigError, match="animal") as error:
+        build_session(
+            ConfigSource.from_request(
+                _renaming_detector_values(detector_config, "critter")
+            ),
+            ConfigSource.from_request(classifier_values),
+        )
+
+    assert "FileNotFoundError" not in str(error.value)

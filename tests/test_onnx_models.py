@@ -11,9 +11,10 @@ from huggingface_hub import constants as hub_constants
 from onnx import TensorProto, helper
 from PIL import Image
 
-from ml_pipeline.main import app
+from ml_pipeline.config import Settings
+from ml_pipeline.main import create_app
 from ml_pipeline.models.model import build_model, load_model, model_class_of
-from ml_pipeline.services.session import build_session
+from ml_pipeline.session.session import ConfigSource, build_session
 
 
 def _write_bundle(
@@ -34,7 +35,9 @@ def _write_bundle(
         [helper.make_tensor_value_info("output0", TensorProto.FLOAT, output_shape)],
         initializer=initializers,
     )
-    model = helper.make_model(graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)])
+    model = helper.make_model(
+        graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)]
+    )
     onnx.checker.check_model(model)
     onnx.save_model(model, directory / "export.onnx")
 
@@ -42,7 +45,11 @@ def _write_bundle(
     preprocessing = [
         {"name": "PILToTensor"},
         {"name": "ToDtype", "args": ["float32"], "kwargs": {"scale": True}},
-        {"name": "Resize", "args": [resize_size], "kwargs": {"interpolation": "nearest", "antialias": False}},
+        {
+            "name": "Resize",
+            "args": [resize_size],
+            "kwargs": {"interpolation": "nearest", "antialias": False},
+        },
     ]
     if role == "classifier":
         preprocessing.append({"name": "CenterCrop", "kwargs": {"size": [2, 2]}})
@@ -50,11 +57,20 @@ def _write_bundle(
     manifest = {
         "schema_version": 1,
         "role": role,
-        "info": {"name": f"tiny-{role}", "version": "1.2", "description": f"Test {role}"},
+        "info": {
+            "name": f"tiny-{role}",
+            "version": "1.2",
+            "description": f"Test {role}",
+        },
         "model_file": "export.onnx",
         "opsets": {"ai.onnx": 18},
         "input": {"name": "images", "dtype": "float32", "shape": input_shape},
-        "output": {"name": "output0", "dtype": "float32", "shape": output_shape, "score_semantics": "probabilities"},
+        "output": {
+            "name": "output0",
+            "dtype": "float32",
+            "shape": output_shape,
+            "score_semantics": "probabilities",
+        },
         "classes": classes,
         "preprocessing": preprocessing,
     }
@@ -71,7 +87,9 @@ def classifier_bundle(tmp_path: Path) -> Path:
     """A classifier emitting two probabilities derived from the red channel."""
     nodes = [
         helper.make_node("Gather", ["images", "red_index"], ["red_channel"], axis=1),
-        helper.make_node("ReduceMean", ["red_channel", "spatial_axes"], ["p_red"], keepdims=0),
+        helper.make_node(
+            "ReduceMean", ["red_channel", "spatial_axes"], ["p_red"], keepdims=0
+        ),
         helper.make_node("Sub", ["one", "p_red"], ["p_other"]),
         helper.make_node("Concat", ["p_red", "p_other"], ["output0"], axis=1),
     ]
@@ -86,7 +104,10 @@ def classifier_bundle(tmp_path: Path) -> Path:
         nodes,
         initializers,
         [1, 2],
-        [{"genus": "Rattus", "species": "rattus"}, {"genus": "Mus", "species": "musculus"}],
+        [
+            {"genus": "Rattus", "species": "rattus"},
+            {"genus": "Mus", "species": "musculus"},
+        ],
     )
 
 
@@ -100,9 +121,21 @@ def detector_bundle(tmp_path: Path) -> Path:
         [0.0, 0.0, 0.25, 1.0, 0.125, 0.0],
     ]
     shape = [1, 4, 6]
-    initializer = helper.make_tensor("decoded_rows", TensorProto.FLOAT, shape, [value for row in rows for value in row])
+    initializer = helper.make_tensor(
+        "decoded_rows",
+        TensorProto.FLOAT,
+        shape,
+        [value for row in rows for value in row],
+    )
     nodes = [helper.make_node("Identity", ["decoded_rows"], ["output0"])]
-    return _write_bundle(tmp_path / "detector", "detector", nodes, [initializer], shape, ["rodent", "person"])
+    return _write_bundle(
+        tmp_path / "detector",
+        "detector",
+        nodes,
+        [initializer],
+        shape,
+        ["rodent", "person"],
+    )
 
 
 @pytest.fixture
@@ -116,7 +149,11 @@ def striped_image() -> Image.Image:
 
 def _deployment(bundle: Path, role: str, conf_limit: float = 0.5) -> dict:
     """Select the ONNX backend and a local bundle directory."""
-    return {"type": f"Onnx{role.capitalize()}", "bundle_path": str(bundle), "conf_limit": conf_limit}
+    return {
+        "type": f"Onnx{role.capitalize()}",
+        "bundle_path": str(bundle),
+        "conf_limit": conf_limit,
+    }
 
 
 def _edit_manifest(bundle: Path, **updates) -> None:
@@ -131,7 +168,9 @@ def test_onnx_classifier_uses_recipe_order_and_preserves_exported_probabilities(
 ) -> None:
     """The configured transform sequence reaches the graph and the scores are used directly."""
     deployment = tmp_path / "classifier.yaml"
-    deployment.write_text(yaml.safe_dump(_deployment(classifier_bundle, "classifier")), encoding="utf-8")
+    deployment.write_text(
+        yaml.safe_dump(_deployment(classifier_bundle, "classifier")), encoding="utf-8"
+    )
     model = load_model(deployment)
 
     probabilities, classifications = model.predict(striped_image)
@@ -143,7 +182,9 @@ def test_onnx_classifier_uses_recipe_order_and_preserves_exported_probabilities(
     assert classification.confidence == pytest.approx(159 / 255)
 
 
-def test_onnx_classifier_can_be_built_repeatedly(classifier_bundle: Path, striped_image: Image.Image) -> None:
+def test_onnx_classifier_can_be_built_repeatedly(
+    classifier_bundle: Path, striped_image: Image.Image
+) -> None:
     """Repeated model construction produces the same predictions."""
     deployment = _deployment(classifier_bundle, "classifier")
 
@@ -155,22 +196,39 @@ def test_onnx_classifier_can_be_built_repeatedly(classifier_bundle: Path, stripe
 
 @pytest.mark.parametrize(
     ("conf_limit", "expected_scores", "expected_labels"),
-    [(0.25, [0.75, 0.25], ["animal", "human"]), (0.0, [0.75, 0.25, 0.125], ["animal", "human", "animal"])],
+    [
+        (0.25, [0.75, 0.25], ["animal", "human"]),
+        (0.0, [0.75, 0.25, 0.125], ["animal", "human", "animal"]),
+    ],
 )
 def test_onnx_detector_returns_ranked_labeled_boxes_without_padding(
-    detector_bundle: Path, striped_image: Image.Image, conf_limit: float, expected_scores, expected_labels
+    detector_bundle: Path,
+    striped_image: Image.Image,
+    conf_limit: float,
+    expected_scores,
+    expected_labels,
 ) -> None:
     """A decoded detection at the threshold is retained, but padding never is."""
-    config = _deployment(detector_bundle, "detector", conf_limit) | {"label_map": {"rodent": "animal", "person": "human"}}
+    config = _deployment(detector_bundle, "detector", conf_limit) | {
+        "label_map": {"rodent": "animal", "person": "human"}
+    }
     scores, detections = build_model(config).predict(striped_image)
 
     assert scores.tolist() == expected_scores
     assert [detection.detected_class for detection in detections] == expected_labels
-    assert detections[0].bbox.model_dump() == {"x_min": 0.0, "y_min": 0.0, "x_max": 0.5, "y_max": 1.0}
+    assert detections[0].bbox.model_dump() == {
+        "x_min": 0.0,
+        "y_min": 0.0,
+        "x_max": 0.5,
+        "y_max": 1.0,
+    }
 
 
 def test_onnx_classifier_loads_manifest_graph_and_card_from_pinned_hub_snapshot(
-    classifier_bundle: Path, striped_image: Image.Image, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    classifier_bundle: Path,
+    striped_image: Image.Image,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A deployment can read a pinned bundle with the real Hub client in offline mode."""
     revision = "a" * 40
@@ -183,13 +241,20 @@ def test_onnx_classifier_loads_manifest_graph_and_card_from_pinned_hub_snapshot(
     monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)
 
     model = build_model(
-        {"type": "OnnxClassifier", "hf_repo": "test-owner/test-classifier", "hf_revision": revision, "conf_limit": 0.5}
+        {
+            "type": "OnnxClassifier",
+            "hf_repo": "test-owner/test-classifier",
+            "hf_revision": revision,
+            "conf_limit": 0.5,
+        }
     )
 
     assert model.info.name == "tiny-classifier"
     assert model.info.version == "1.2"
     _, classifications = model.predict(striped_image)
-    assert [classification.species for classification in classifications] == ["musculus"]
+    assert [classification.species for classification in classifications] == [
+        "musculus"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -198,7 +263,14 @@ def test_onnx_classifier_loads_manifest_graph_and_card_from_pinned_hub_snapshot(
         ({"preprocessing": [{"name": "collections.Counter"}]}, "transform"),
         ({"opsets": {"ai.onnx": 17}}, "opset"),
         (
-            {"output": {"name": "output0", "dtype": "float32", "shape": [1, 3], "score_semantics": "probabilities"}},
+            {
+                "output": {
+                    "name": "output0",
+                    "dtype": "float32",
+                    "shape": [1, 3],
+                    "score_semantics": "probabilities",
+                }
+            },
             "shape|class count|taxonomy",
         ),
     ],
@@ -215,7 +287,9 @@ def test_onnx_model_rejects_incompatible_manifest_during_build(
 def test_onnx_bundle_requires_the_model_card(classifier_bundle: Path) -> None:
     """A graph and serving config alone are an incomplete bundle."""
     (classifier_bundle / "README.md").unlink()
-    with pytest.raises((FileNotFoundError, ValueError), match=r"(?i)(README\.md|model card)"):
+    with pytest.raises(
+        (FileNotFoundError, ValueError), match=r"(?i)(README\.md|model card)"
+    ):
         build_model(_deployment(classifier_bundle, "classifier"))
 
 
@@ -227,18 +301,26 @@ def test_custom_torch_model_types_are_no_longer_selectable(model_type: str) -> N
 
 
 def test_invalid_onnx_reload_keeps_the_running_session(
-    detector_bundle: Path, classifier_bundle: Path, monkeypatch: pytest.MonkeyPatch
+    detector_bundle: Path, classifier_bundle: Path
 ) -> None:
     """A graph/manifest mismatch is a 422 and the live session still serves its original cards."""
-    detector = _deployment(detector_bundle, "detector")
+    # a session needs a detector that outputs `animal`
+    detector = _deployment(detector_bundle, "detector") | {
+        "label_map": {"rodent": "animal", "person": "human"}
+    }
     classifier = _deployment(classifier_bundle, "classifier")
-    monkeypatch.setattr(app.state, "session", build_session(detector, classifier))
+    app = create_app(Settings(_env_file=None))
+    app.state.session = build_session(
+        ConfigSource.from_request(detector), ConfigSource.from_request(classifier)
+    )
     client = TestClient(app)
     before = client.get("/api/v1/session")
     assert before.status_code == 200
 
     _edit_manifest(classifier_bundle, opsets={"ai.onnx": 17})
-    failure = client.post("/api/v1/session", json={"detector": detector, "classifier": classifier})
+    failure = client.post(
+        "/api/v1/session", json={"detector": detector, "classifier": classifier}
+    )
 
     assert failure.status_code == 422
     assert "opset" in failure.json()["detail"].lower()
