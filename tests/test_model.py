@@ -42,7 +42,13 @@ from ml_pipeline.models.model import (
     read_config,
     resolve_weights,
 )
-from ml_pipeline.schemas.analysis import BoundingBox, Classification, Detection, ModelInfo, Taxon
+from ml_pipeline.schemas.analysis import (
+    BoundingBox,
+    Classification,
+    Detection,
+    ModelInfo,
+    Taxon,
+)
 from tests import tiny_models
 from tests.taxonomy_support import deepest_rank, probability_vector, weighted_taxa
 
@@ -88,7 +94,14 @@ DETECTOR_ROWS = [
     [0.1, 0.2, 0.4, 0.5, 0.6, 0.0],
     [0.2, 0.1, 0.9, 0.8, 0.95, 1.0],
     [0.3, 0.3, 0.6, 0.6, 0.05, 2.0],
-    [-1.0, -1.0, -1.0, -1.0, 0.0, -5.0],  # padding: score 0, arbitrary (even invalid) box and class
+    [
+        -1.0,
+        -1.0,
+        -1.0,
+        -1.0,
+        0.0,
+        -5.0,
+    ],  # padding: score 0, arbitrary (even invalid) box and class
 ]
 
 SPECIESNET_V403B = "kaggle:google/speciesnet/pyTorch/v4.0.3b/1"
@@ -109,7 +122,14 @@ def data_dir(tmp_path_factory) -> Path:
 @pytest.fixture(scope="session")
 def colour_images() -> list[Image.Image]:
     """Six 32x32 RGB images of distinct uniform colours, so model outputs differ per image."""
-    colours = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0), (0, 255, 255), (40, 40, 40)]
+    colours = [
+        (255, 0, 0),
+        (0, 255, 0),
+        (0, 0, 255),
+        (255, 255, 0),
+        (0, 255, 255),
+        (40, 40, 40),
+    ]
     return [Image.new("RGB", (32, 32), colour) for colour in colours]
 
 
@@ -126,20 +146,28 @@ def _open_rgb(path: Path) -> Image.Image:
 @pytest.fixture(scope="session")
 def colour_classifier_bundle(data_dir: Path) -> Path:
     """A tiny ONNX classifier with an RGB-dependent probability vector."""
-    return tiny_models.write_colour_classifier(data_dir / "classifier", info=INFO, classes=TAXA)
+    return tiny_models.write_colour_classifier(
+        data_dir / "classifier", info=INFO, classes=TAXA
+    )
 
 
 @pytest.fixture
 def mutable_classifier_bundle(tmp_path: Path) -> Path:
     """Give each test its own classifier bundle to corrupt or remove files from."""
-    return tiny_models.write_colour_classifier(tmp_path / "classifier", info=INFO, classes=TAXA)
+    return tiny_models.write_colour_classifier(
+        tmp_path / "classifier", info=INFO, classes=TAXA
+    )
 
 
 @pytest.fixture(scope="session")
 def fixed_detector_bundle(data_dir: Path) -> Path:
     """A real ONNX graph returning DETECTOR_ROWS for each image."""
     return tiny_models.write_constant_bundle(
-        data_dir / "detector", role="detector", info=INFO, classes=DETECTOR_LABELS, output=[DETECTOR_ROWS]
+        data_dir / "detector",
+        role="detector",
+        info=INFO,
+        classes=DETECTOR_LABELS,
+        output=[DETECTOR_ROWS],
     )
 
 
@@ -157,7 +185,9 @@ def placeholder_taxa(count: int) -> list[dict]:
     return [{"genus": f"Genus{i}", "species": f"species{i}"} for i in range(count)]
 
 
-def assert_rolled_up_passes(classifications: list[Classification], conf_limit: float) -> None:
+def assert_rolled_up_passes(
+    classifications: list[Classification], conf_limit: float
+) -> None:
     """Rolled-up sums are float64 and may lie up to one millionth (relative) below conf_limit."""
     assert all(c.confidence >= conf_limit * (1 - 1e-6) for c in classifications)
 
@@ -191,10 +221,15 @@ def assert_classifier_payload(
         for classification in classifications:
             index = species.index(classification.species)
             assert classification.confidence == pytest.approx(float(probs[index]))
-            assert classification.model_dump(exclude={"confidence"}) == Taxon(**taxa[index]).model_dump()
+            assert (
+                classification.model_dump(exclude={"confidence"})
+                == Taxon(**taxa[index]).model_dump()
+            )
 
 
-def assert_detector_payload(scores: torch.Tensor, detections: list[Detection], conf_limit: float) -> None:
+def assert_detector_payload(
+    scores: torch.Tensor, detections: list[Detection], conf_limit: float
+) -> None:
     """Shared detector invariants for one image: CPU scores aligned with unclassified
     Detections, sorted descending, all >= conf_limit, boxes relative with min <= max."""
     assert scores.device.type == "cpu"
@@ -213,7 +248,11 @@ def assert_detector_payload(scores: torch.Tensor, detections: list[Detection], c
 
 def _box_coords(detections: list[Detection]) -> list[float]:
     """Corners of all boxes as one flat list (pytest.approx does not compare nested tuples)."""
-    return [c for d in detections for c in (d.bbox.x_min, d.bbox.y_min, d.bbox.x_max, d.bbox.y_max)]
+    return [
+        c
+        for d in detections
+        for c in (d.bbox.x_min, d.bbox.y_min, d.bbox.x_max, d.bbox.y_max)
+    ]
 
 
 # --------------------------------------------------------------------------- ONNX
@@ -221,16 +260,24 @@ def _box_coords(detections: list[Detection]) -> list[float]:
 
 @PROPERTY_SETTINGS
 @given(conf_limit=st.floats(min_value=0.0, max_value=1.0, width=32))
-def test_onnx_classifier_payload_invariants(colour_classifier_bundle, colour_images, conf_limit):
+def test_onnx_classifier_payload_invariants(
+    colour_classifier_bundle, colour_images, conf_limit
+):
     """A complete, ordered probability vector maps to thresholded taxonomy."""
-    model = build_model(_onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit))
+    model = build_model(
+        _onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit)
+    )
     for image in colour_images:
         probs, classifications = model.predict(image)
-        assert_classifier_payload(probs, classifications, TAXA, conf_limit, sum_atol=1e-5)
+        assert_classifier_payload(
+            probs, classifications, TAXA, conf_limit, sum_atol=1e-5
+        )
 
 
 @pytest.mark.parametrize("conf_limit", [0, 1])
-def test_integer_conf_limit_is_accepted(colour_classifier_bundle, colour_images, conf_limit):
+def test_integer_conf_limit_is_accepted(
+    colour_classifier_bundle, colour_images, conf_limit
+):
     """YAML integer confidence limits at either endpoint are valid."""
     probs, classifications = build_model(
         _onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit)
@@ -251,10 +298,15 @@ def test_onnx_classifier_accepts_different_source_image_sizes(colour_classifier_
 @given(conf_limit=st.floats(min_value=0.0, max_value=1.0, width=32))
 def test_onnx_detector_conf_limit(fixed_detector_bundle, colour_images, conf_limit):
     """Only real rows meeting the confidence limit are kept in descending order."""
-    model = build_model(_onnx_config(fixed_detector_bundle, "detector", conf_limit=conf_limit))
+    model = build_model(
+        _onnx_config(fixed_detector_bundle, "detector", conf_limit=conf_limit)
+    )
     scores, detections = model.predict(colour_images[0])
     source_scores = [float(np.float32(score)) for _, _, _, _, score, _ in DETECTOR_ROWS]
-    expected = sorted((score for score in source_scores if score and score >= conf_limit), reverse=True)
+    expected = sorted(
+        (score for score in source_scores if score and score >= conf_limit),
+        reverse=True,
+    )
     assert scores.tolist() == pytest.approx(expected)
     assert_detector_payload(scores, detections, conf_limit)
 
@@ -263,9 +315,15 @@ def test_onnx_detector_checks_only_kept_rows(tmp_path, colour_images):
     """A below-threshold row does not validate the coordinates and class it discarded."""
     rows = [[0.1, 0.1, 0.5, 0.5, 0.9, 0.0], [2.0, -1.0, 0.5, 0.5, 0.3, 99.0]]
     bundle = tiny_models.write_constant_bundle(
-        tmp_path / "detector", role="detector", info=INFO, classes=DETECTOR_LABELS, output=[rows]
+        tmp_path / "detector",
+        role="detector",
+        info=INFO,
+        classes=DETECTOR_LABELS,
+        output=[rows],
     )
-    scores, detections = build_model(_onnx_config(bundle, "detector", conf_limit=0.5)).predict(colour_images[0])
+    scores, detections = build_model(
+        _onnx_config(bundle, "detector", conf_limit=0.5)
+    ).predict(colour_images[0])
     assert scores.tolist() == pytest.approx([0.9])
     assert [d.detected_class for d in detections] == ["animal"]
 
@@ -280,7 +338,9 @@ def test_onnx_detector_number_of_rows_may_vary_between_calls(tmp_path, colour_im
     initializers = [
         helper.make_tensor("red_pixel", TensorProto.INT64, [1, 4], [0, 0, 0, 0]),
         helper.make_tensor("cutoffs", TensorProto.FLOAT, [2], [0.0, 0.5]),
-        helper.make_tensor("boxes", TensorProto.FLOAT, [1, 2, 6], DETECTOR_ROWS[0] + DETECTOR_ROWS[1]),
+        helper.make_tensor(
+            "boxes", TensorProto.FLOAT, [1, 2, 6], DETECTOR_ROWS[0] + DETECTOR_ROWS[1]
+        ),
     ]
     bundle = tiny_models.write_bundle(
         tmp_path / "dynamic",
@@ -298,20 +358,28 @@ def test_onnx_detector_number_of_rows_may_vary_between_calls(tmp_path, colour_im
 
     assert [d.detected_class for d in red] == ["human", "animal"]
     assert [d.detected_class for d in blue] == ["animal"]
-    assert _box_coords(red) == pytest.approx(DETECTOR_ROWS[1][:4] + DETECTOR_ROWS[0][:4])
+    assert _box_coords(red) == pytest.approx(
+        DETECTOR_ROWS[1][:4] + DETECTOR_ROWS[0][:4]
+    )
     assert _box_coords(blue) == pytest.approx(DETECTOR_ROWS[0][:4])
 
 
 def test_label_map_renames_mapped_labels_only(fixed_detector_bundle, colour_images):
     """Mapped labels are renamed and unmapped labels stay verbatim."""
-    config = _onnx_config(fixed_detector_bundle, "detector", label_map={"animal": "rodent", "vehicle": "car"})
+    config = _onnx_config(
+        fixed_detector_bundle,
+        "detector",
+        label_map={"animal": "rodent", "vehicle": "car"},
+    )
     _, detections = build_model(config).predict(colour_images[0])
     assert [d.detected_class for d in detections] == ["human", "rodent", "car"]
 
 
 def test_label_map_with_unknown_label_raises(fixed_detector_bundle):
     """A typo that names a label the model cannot emit is rejected."""
-    config = _onnx_config(fixed_detector_bundle, "detector", label_map={"anmal": "rodent"})
+    config = _onnx_config(
+        fixed_detector_bundle, "detector", label_map={"anmal": "rodent"}
+    )
     with pytest.raises(ValueError, match="anmal"):
         build_model(config)
 
@@ -329,7 +397,9 @@ def test_label_map_with_unknown_label_raises(fixed_detector_bundle):
 def test_invalid_onnx_label_map_raises(fixed_detector_bundle, label_map, error):
     """A label map accepts only non-empty strings as keys and values."""
     with pytest.raises(error):
-        build_model(_onnx_config(fixed_detector_bundle, "detector", label_map=label_map))
+        build_model(
+            _onnx_config(fixed_detector_bundle, "detector", label_map=label_map)
+        )
 
 
 @pytest.mark.parametrize(
@@ -347,7 +417,11 @@ def test_invalid_onnx_label_map_raises(fixed_detector_bundle, label_map, error):
 def test_onnx_classifier_contract_violations_raise(tmp_path, colour_images, output):
     """The classifier refuses invalid tensor shapes and probability vectors."""
     bundle = tiny_models.write_constant_bundle(
-        tmp_path / "classifier", role="classifier", info=INFO, classes=TAXA, output=output
+        tmp_path / "classifier",
+        role="classifier",
+        info=INFO,
+        classes=TAXA,
+        output=output,
     )
     with pytest.raises(ValueError):
         build_model(_onnx_config(bundle, "classifier")).predict(colour_images[0])
@@ -356,10 +430,16 @@ def test_onnx_classifier_contract_violations_raise(tmp_path, colour_images, outp
 def test_onnx_classifier_rolls_up_when_no_class_passes(tmp_path, colour_images):
     """The two Rattus species pass only together, as their genus; the probabilities stay raw."""
     bundle = tiny_models.write_constant_bundle(
-        tmp_path / "classifier", role="classifier", info=INFO, classes=TAXA, output=[[0.35, 0.35, 0.3]]
+        tmp_path / "classifier",
+        role="classifier",
+        info=INFO,
+        classes=TAXA,
+        output=[[0.35, 0.35, 0.3]],
     )
 
-    probs, classifications = build_model(_onnx_config(bundle, "classifier", conf_limit=0.5)).predict(colour_images[0])
+    probs, classifications = build_model(
+        _onnx_config(bundle, "classifier", conf_limit=0.5)
+    ).predict(colour_images[0])
 
     assert probs.tolist() == pytest.approx([0.35, 0.35, 0.3])
     (rolled_up,) = classifications
@@ -385,17 +465,33 @@ def test_onnx_classifier_rolls_up_when_no_class_passes(tmp_path, colour_images):
         [[[0.1, 0.1, 0.5, 0.5, 0.9, 99.0]]],
     ],
     ids=[
-        "rank", "columns", "batch", "score_range", "score_nan", "score_negative", "box_range",
-        "inverted_x", "inverted_y", "class_fraction", "class_negative", "class_too_large",
+        "rank",
+        "columns",
+        "batch",
+        "score_range",
+        "score_nan",
+        "score_negative",
+        "box_range",
+        "inverted_x",
+        "inverted_y",
+        "class_fraction",
+        "class_negative",
+        "class_too_large",
     ],
 )
 def test_onnx_detector_contract_violations_raise(tmp_path, colour_images, output):
     """The detector refuses invalid tensor shapes, scores, boxes, and classes."""
     bundle = tiny_models.write_constant_bundle(
-        tmp_path / "detector", role="detector", info=INFO, classes=DETECTOR_LABELS, output=output
+        tmp_path / "detector",
+        role="detector",
+        info=INFO,
+        classes=DETECTOR_LABELS,
+        output=output,
     )
     with pytest.raises(ValueError):
-        build_model(_onnx_config(bundle, "detector", conf_limit=0.25)).predict(colour_images[0])
+        build_model(_onnx_config(bundle, "detector", conf_limit=0.25)).predict(
+            colour_images[0]
+        )
 
 
 # ------------------------------------------------------------------ predict input
@@ -453,7 +549,11 @@ def test_build_transform_empty_is_identity(preprocessing):
 
 
 DETERMINISTIC_TRANSFORMS = [
-    ("resize", {"size": [16, 16], "interpolation": "bilinear", "antialias": True}, v2.Resize),
+    (
+        "resize",
+        {"size": [16, 16], "interpolation": "bilinear", "antialias": True},
+        v2.Resize,
+    ),
     ("center_crop", {"size": [10, 10]}, v2.CenterCrop),
     ("grayscale", {"num_output_channels": 3}, v2.Grayscale),
     ("random_horizontal_flip", {"p": 1.0}, v2.RandomHorizontalFlip),
@@ -490,7 +590,9 @@ def test_build_transform_name_matching_ignores_case_and_underscores():
     assert np.array_equal(np.asarray(flipped), np.asarray(image)[:, ::-1])
 
 
-@pytest.mark.parametrize("name", ["no_such_transform", "functional", "query_size", "transform"])
+@pytest.mark.parametrize(
+    "name", ["no_such_transform", "functional", "query_size", "transform"]
+)
 def test_build_transform_rejects_unknown_and_non_transform_names(name):
     """Only concrete v2.Transform subclasses resolve; anything else (including the abstract
     base `Transform`) is a ValueError."""
@@ -555,8 +657,15 @@ def test_onnx_model_requires_manifest_keys(mutable_classifier_bundle, key):
         ("classes", [{"genus": "Rattus", "specis": "norvegicus"}]),
     ],
     ids=[
-        "empty_info", "missing_name", "string_info", "misspelled_info",
-        "string_classes", "mapping_classes", "scalar_classes", "empty_classes", "non_string_genus",
+        "empty_info",
+        "missing_name",
+        "string_info",
+        "misspelled_info",
+        "string_classes",
+        "mapping_classes",
+        "scalar_classes",
+        "empty_classes",
+        "non_string_genus",
         "misspelled_taxon_key",
     ],
 )
@@ -568,11 +677,17 @@ def test_onnx_model_rejects_malformed_metadata(mutable_classifier_bundle, key, v
         build_model(_onnx_config(mutable_classifier_bundle, "classifier"))
 
 
-@pytest.mark.parametrize("classes", [[], ["animal", "animal"], ["animal", ""], ["animal", 1], "animal"])
+@pytest.mark.parametrize(
+    "classes", [[], ["animal", "animal"], ["animal", ""], ["animal", 1], "animal"]
+)
 def test_onnx_detector_requires_valid_labels(tmp_path, classes):
     """Detector labels must be distinct, non-empty strings."""
     bundle = tiny_models.write_constant_bundle(
-        tmp_path / "detector", role="detector", info=INFO, classes=classes, output=[DETECTOR_ROWS]
+        tmp_path / "detector",
+        role="detector",
+        info=INFO,
+        classes=classes,
+        output=[DETECTOR_ROWS],
     )
     with pytest.raises((ValueError, TypeError)):
         build_model(_onnx_config(bundle, "detector"))
@@ -604,24 +719,36 @@ def test_onnx_model_rejects_preprocessing_outputs_that_do_not_match_the_input(
     path = mutable_classifier_bundle / "config.yaml"
     _write_config(path, read_config(path) | {"preprocessing": recipe})
     with pytest.raises((TypeError, ValueError), match="(?i)tensor|input|shape|dtype"):
-        build_model(_onnx_config(mutable_classifier_bundle, "classifier")).predict(colour_images[0])
+        build_model(_onnx_config(mutable_classifier_bundle, "classifier")).predict(
+            colour_images[0]
+        )
 
 
 def test_onnx_rejects_an_external_tensor_sidecar(tmp_path):
     """A graph using separate ONNX tensor data is outside the three-file bundle format."""
     bundle = tiny_models.write_constant_bundle(
-        tmp_path / "detector", role="detector", info=INFO, classes=DETECTOR_LABELS, output=[DETECTOR_ROWS]
+        tmp_path / "detector",
+        role="detector",
+        info=INFO,
+        classes=DETECTOR_LABELS,
+        output=[DETECTOR_ROWS],
     )
     path = bundle / "model.onnx"
     onnx.save_model(
-        onnx.load(path), path, save_as_external_data=True, location="tensor.data", size_threshold=0
+        onnx.load(path),
+        path,
+        save_as_external_data=True,
+        location="tensor.data",
+        size_threshold=0,
     )
     assert (bundle / "tensor.data").is_file()
     with pytest.raises(ValueError, match="(?i)external"):
         build_model(_onnx_config(bundle, "detector"))
 
 
-@pytest.mark.parametrize("content", [b"not an ONNX graph", b"", b'{"weights": [1, 2, 3]}'])
+@pytest.mark.parametrize(
+    "content", [b"not an ONNX graph", b"", b'{"weights": [1, 2, 3]}']
+)
 def test_invalid_onnx_graph_is_a_config_error(mutable_classifier_bundle, content):
     """Invalid model bytes are rejected when the bundle is loaded."""
     (mutable_classifier_bundle / "model.onnx").write_bytes(content)
@@ -639,7 +766,12 @@ def test_missing_local_graph_stays_a_file_not_found_error(mutable_classifier_bun
 def test_yolo_classifier_requires_classes(tmp_path):
     """Classes have no default for YOLO classifiers either (checked before any weights)."""
     with pytest.raises(TypeError):
-        YoloClassifier(info=INFO, model_path=tmp_path / "missing.pt", preprocessing={}, conf_limit=0.1)
+        YoloClassifier(
+            info=INFO,
+            model_path=tmp_path / "missing.pt",
+            preprocessing={},
+            conf_limit=0.1,
+        )
 
 
 @pytest.mark.parametrize("model_class", [YoloClassifier, YoloDetector])
@@ -658,10 +790,20 @@ def test_neither_model_path_nor_hf_repo_raises(model_class):
         {},
         {"hf_repo": "org/repository"},
         {"hf_repo": "org/repository", "hf_revision": "main"},
-        {"hf_repo": "org/repository", "hf_revision": "a" * 40, "bundle_path": "/tmp/unused"},
+        {
+            "hf_repo": "org/repository",
+            "hf_revision": "a" * 40,
+            "bundle_path": "/tmp/unused",
+        },
         {"hf_revision": "a" * 40, "bundle_path": "/tmp/unused"},
     ],
-    ids=["neither_source", "missing_revision", "floating_revision", "two_sources", "revision_without_repo"],
+    ids=[
+        "neither_source",
+        "missing_revision",
+        "floating_revision",
+        "two_sources",
+        "revision_without_repo",
+    ],
 )
 def test_onnx_selector_rejects_invalid_sources(options):
     """A deployment selects exactly one local bundle or pinned Hub revision."""
@@ -673,14 +815,18 @@ def test_onnx_selector_rejects_invalid_sources(options):
 def test_conf_limit_outside_unit_interval_raises(colour_classifier_bundle, conf_limit):
     """Confidence limits must lie in [0, 1]."""
     with pytest.raises(ValueError):
-        build_model(_onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit))
+        build_model(
+            _onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit)
+        )
 
 
 @pytest.mark.parametrize("conf_limit", ["0.5", None, True])
 def test_non_numeric_conf_limit_raises(colour_classifier_bundle, conf_limit):
     """Strings and bools cannot be used as confidence limits."""
     with pytest.raises(TypeError):
-        build_model(_onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit))
+        build_model(
+            _onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit)
+        )
 
 
 # ---------------------------------------------------------------------- config files
@@ -733,25 +879,39 @@ def test_weights_describe_a_local_graph_path(colour_classifier_bundle):
 
 @pytest.mark.parametrize(
     ("model_type", "model_class"),
-    [("OnnxDetector", OnnxDetector), ("SpeciesnetClassifier", SpeciesnetClassifier), ("YoloDetector", YoloDetector)],
+    [
+        ("OnnxDetector", OnnxDetector),
+        ("SpeciesnetClassifier", SpeciesnetClassifier),
+        ("YoloDetector", YoloDetector),
+    ],
 )
 def test_model_class_of_names_the_class_without_building(model_type, model_class):
     """The class a config names is known without loading its model."""
-    assert model_class_of({"type": model_type, "model_path": "/nonexistent.pt"}) is model_class
+    assert (
+        model_class_of({"type": model_type, "model_path": "/nonexistent.pt"})
+        is model_class
+    )
 
 
-@pytest.mark.parametrize(("config", "error"), [({}, ValueError), ({"type": "ResNet"}, ValueError), ([], TypeError)])
+@pytest.mark.parametrize(
+    ("config", "error"),
+    [({}, ValueError), ({"type": "ResNet"}, ValueError), ([], TypeError)],
+)
 def test_model_class_of_rejects_unknown_or_missing_types(config, error):
     """A config without a known type (or no mapping at all) names no class."""
     with pytest.raises(error):
         model_class_of(config)
 
 
-def test_load_model_matches_keyword_construction(colour_classifier_bundle, colour_images, tmp_path):
+def test_load_model_matches_keyword_construction(
+    colour_classifier_bundle, colour_images, tmp_path
+):
     """A file selector and direct construction produce the same predictions on real images."""
     config = _onnx_config(colour_classifier_bundle, "classifier")
     from_file = load_model(_write_config(tmp_path / "cls.yaml", config))
-    from_kwargs = OnnxClassifier(bundle_path=colour_classifier_bundle, conf_limit=config["conf_limit"])
+    from_kwargs = OnnxClassifier(
+        bundle_path=colour_classifier_bundle, conf_limit=config["conf_limit"]
+    )
 
     assert type(from_file) is OnnxClassifier
     assert from_file.info == from_kwargs.info
@@ -762,9 +922,13 @@ def test_load_model_matches_keyword_construction(colour_classifier_bundle, colou
         assert payload_file == payload_kwargs
 
 
-def test_load_model_builds_an_onnx_detector(fixed_detector_bundle, colour_images, tmp_path):
+def test_load_model_builds_an_onnx_detector(
+    fixed_detector_bundle, colour_images, tmp_path
+):
     """A detector config builds a functional ONNX detector with the supplied label map."""
-    config = _onnx_config(fixed_detector_bundle, "detector", conf_limit=0.5, label_map={"human": "person"})
+    config = _onnx_config(
+        fixed_detector_bundle, "detector", conf_limit=0.5, label_map={"human": "person"}
+    )
     model = load_model(_write_config(tmp_path / "det.yaml", config))
     assert type(model) is OnnxDetector
     _, detections = model.predict(colour_images[0])
@@ -773,14 +937,23 @@ def test_load_model_builds_an_onnx_detector(fixed_detector_bundle, colour_images
 
 def test_load_model_builds_speciesnet(speciesnet_stub, tmp_path):
     """`type: SpeciesnetDetector` builds SpeciesNet, which needs no weights source."""
-    config = {"type": "SpeciesnetDetector", "info": INFO, "preprocessing": {}, "conf_limit": 0.1}
+    config = {
+        "type": "SpeciesnetDetector",
+        "info": INFO,
+        "preprocessing": {},
+        "conf_limit": 0.1,
+    }
     model = load_model(_write_config(tmp_path / "speciesnet.yaml", config))
     assert type(model) is SpeciesnetDetector
     assert speciesnet_stub.instances[-1].model_name == SPECIESNET_V403B
 
 
-@pytest.mark.parametrize("model_type", [None, "ResNet", "onnxclassifier", "ModelBase", 3])
-def test_load_model_unknown_or_missing_type_raises(colour_classifier_bundle, tmp_path, model_type):
+@pytest.mark.parametrize(
+    "model_type", [None, "ResNet", "onnxclassifier", "ModelBase", 3]
+)
+def test_load_model_unknown_or_missing_type_raises(
+    colour_classifier_bundle, tmp_path, model_type
+):
     """Type must name one of the model classes exactly."""
     config = _onnx_config(colour_classifier_bundle, "classifier")
     if model_type is None:
@@ -799,7 +972,9 @@ def test_load_model_missing_required_key_raises(colour_classifier_bundle, tmp_pa
         load_model(_write_config(tmp_path / "cls.yaml", config))
 
 
-@pytest.mark.parametrize("extra", [{"learning_rate": 0.1}, {"batch_size": 4}, {"apply_softmax": True}])
+@pytest.mark.parametrize(
+    "extra", [{"learning_rate": 0.1}, {"batch_size": 4}, {"apply_softmax": True}]
+)
 def test_load_model_unknown_key_raises(colour_classifier_bundle, tmp_path, extra):
     """Unknown and retired settings are errors."""
     config = _onnx_config(colour_classifier_bundle, "classifier") | extra
@@ -819,7 +994,9 @@ def hub_stub(monkeypatch, tmp_path):
         calls.append({"repo_id": repo_id, "filename": filename, "revision": revision})
         return str(tmp_path / filename)
 
-    monkeypatch.setattr("ml_pipeline.models.model.hf_hub_download", fake_hf_hub_download)
+    monkeypatch.setattr(
+        "ml_pipeline.models.model.hf_hub_download", fake_hf_hub_download
+    )
     return calls
 
 
@@ -842,7 +1019,9 @@ def test_failing_hub_download_raises_weights_download_error(monkeypatch, error):
     def failing_hf_hub_download(repo_id, filename, revision=None, **kwargs):
         raise error
 
-    monkeypatch.setattr("ml_pipeline.models.model.hf_hub_download", failing_hf_hub_download)
+    monkeypatch.setattr(
+        "ml_pipeline.models.model.hf_hub_download", failing_hf_hub_download
+    )
     with pytest.raises(WeightsDownloadError) as excinfo:
         resolve_weights(None, "org/rodent-models", "cls.pt", None)
     assert excinfo.value.__cause__ is error
@@ -850,10 +1029,18 @@ def test_failing_hub_download_raises_weights_download_error(monkeypatch, error):
 
 
 @pytest.mark.parametrize("revision", [None, "v1.2"])
-def test_hf_download_uses_configured_repo_file_and_revision(hub_stub, tmp_path, revision):
+def test_hf_download_uses_configured_repo_file_and_revision(
+    hub_stub, tmp_path, revision
+):
     """Legacy file downloads forward the configured repository, filename and revision."""
     path = resolve_weights(None, "org/rodent-models", "weights/classifier.pt", revision)
-    assert hub_stub == [{"repo_id": "org/rodent-models", "filename": "weights/classifier.pt", "revision": revision}]
+    assert hub_stub == [
+        {
+            "repo_id": "org/rodent-models",
+            "filename": "weights/classifier.pt",
+            "revision": revision,
+        }
+    ]
     assert path == tmp_path / "weights/classifier.pt"
 
 
@@ -866,7 +1053,9 @@ def test_hf_download_uses_configured_repo_file_and_revision(hub_stub, tmp_path, 
         ("model.pt", None, None, "v1"),
     ],
 )
-def test_invalid_legacy_weight_sources_fail_before_download(hub_stub, local, repo, filename, revision):
+def test_invalid_legacy_weight_sources_fail_before_download(
+    hub_stub, local, repo, filename, revision
+):
     """Conflicting and incomplete single-file selectors do not contact the Hub."""
     with pytest.raises(ValueError):
         resolve_weights(local, repo, filename, revision)
@@ -904,7 +1093,9 @@ def yolo_weights(pytestconfig):
 
     cache = getattr(pytestconfig, "cache", None)
     if cache is None:
-        pytest.fail("the YOLO tests keep their weights in the pytest cache; do not run with -p no:cacheprovider")
+        pytest.fail(
+            "the YOLO tests keep their weights in the pytest cache; do not run with -p no:cacheprovider"
+        )
     weights_dir = cache.mkdir("yolo_weights")
 
     def weights(name: str) -> Path:
@@ -912,8 +1103,10 @@ def yolo_weights(pytestconfig):
         try:
             if not path.exists():
                 YOLO(str(path))
-        except Exception as error:  # any failure here means the fixture is unusable
-            pytest.fail(f"pretrained YOLO weights not cached and download failed: {error}")
+        except Exception as error:  # noqa: BLE001 - any failure here means the fixture is unusable
+            pytest.fail(
+                f"pretrained YOLO weights not cached and download failed: {error}"
+            )
         return path
 
     return weights
@@ -927,22 +1120,31 @@ def ultralytics_images() -> dict[str, Path]:
     return {"bus": ASSETS / "bus.jpg", "zidane": ASSETS / "zidane.jpg"}
 
 
-def _direct_yolo_detections(weights: Path, image: Image.Image, conf: float) -> list[tuple[float, str]]:
+def _direct_yolo_detections(
+    weights: Path, image: Image.Image, conf: float
+) -> list[tuple[float, str]]:
     """(score, COCO name) of every box of a plain ultralytics call, sorted by descending score."""
     from ultralytics import YOLO
 
     model = YOLO(str(weights))
     result = model.predict(source=image, conf=conf, device="cpu", verbose=False)[0]
     boxes = result.boxes
-    pairs = [(score, model.names[int(cls)]) for score, cls in zip(boxes.conf.tolist(), boxes.cls.tolist())]
+    pairs = [
+        (score, model.names[int(cls)])
+        for score, cls in zip(boxes.conf.tolist(), boxes.cls.tolist())
+    ]
     return sorted(pairs, key=lambda pair: pair[0], reverse=True)
 
 
-def test_yolo_detector_returns_labelled_boxes_of_all_classes(yolo_weights, ultralytics_images):
+def test_yolo_detector_returns_labelled_boxes_of_all_classes(
+    yolo_weights, ultralytics_images
+):
     """The pretrained COCO detector: every box of every class is kept and labelled with its
     COCO name, with the same scores as a plain ultralytics call, sorted above conf_limit."""
     weights = yolo_weights("yolo26n.pt")
-    model = YoloDetector(info=INFO, model_path=weights, preprocessing={}, conf_limit=0.25)
+    model = YoloDetector(
+        info=INFO, model_path=weights, preprocessing={}, conf_limit=0.25
+    )
     image = _open_rgb(ultralytics_images["bus"])
     scores, detections = model.predict(image)
 
@@ -989,7 +1191,10 @@ def test_yolo_applies_configured_preprocessing(yolo_weights, ultralytics_images)
     detections as running ultralytics on the mirrored image."""
     weights = yolo_weights("yolo26n.pt")
     model = YoloDetector(
-        info=INFO, model_path=weights, preprocessing={"random_horizontal_flip": {"p": 1.0}}, conf_limit=0.25
+        info=INFO,
+        model_path=weights,
+        preprocessing={"random_horizontal_flip": {"p": 1.0}},
+        conf_limit=0.25,
     )
     image = _open_rgb(ultralytics_images["bus"])
     scores, _ = model.predict(image)
@@ -1007,29 +1212,45 @@ def test_yolo_missing_non_asset_path_raises_without_network(tmp_path, monkeypatc
 
     monkeypatch.setattr(socket.socket, "connect", record_connect)
     with pytest.raises(FileNotFoundError):
-        YoloDetector(info=INFO, model_path=tmp_path / "rodnet.pt", preprocessing={}, conf_limit=0.25)
+        YoloDetector(
+            info=INFO,
+            model_path=tmp_path / "rodnet.pt",
+            preprocessing={},
+            conf_limit=0.25,
+        )
     assert attempts == []
 
 
 def test_yolo_rejects_non_pil_preprocessing_output(yolo_weights, ultralytics_images):
     """YOLO preprocesses internally, so configured transforms must keep PIL images."""
     model = YoloDetector(
-        info=INFO, model_path=yolo_weights("yolo26n.pt"), preprocessing={"pil_to_tensor": {}}, conf_limit=0.25
+        info=INFO,
+        model_path=yolo_weights("yolo26n.pt"),
+        preprocessing={"pil_to_tensor": {}},
+        conf_limit=0.25,
     )
     with pytest.raises(TypeError):
         model.predict(_open_rgb(ultralytics_images["bus"]))
 
 
-def test_yolo_classifier_maps_probabilities_to_taxonomy(yolo_weights, ultralytics_images):
+def test_yolo_classifier_maps_probabilities_to_taxonomy(
+    yolo_weights, ultralytics_images
+):
     """The pretrained ImageNet classifier: full probability vector plus sorted,
     conf_limit-filtered classifications carrying the configured taxonomy."""
     taxa = placeholder_taxa(1000)  # one entry per ImageNet class
     model = YoloClassifier(
-        info=INFO, model_path=yolo_weights("yolo26n-cls.pt"), preprocessing={}, conf_limit=0.05, classes=taxa
+        info=INFO,
+        model_path=yolo_weights("yolo26n-cls.pt"),
+        preprocessing={},
+        conf_limit=0.05,
+        classes=taxa,
     )
     probs, classifications = model.predict(_open_rgb(ultralytics_images["bus"]))
 
-    assert_classifier_payload(probs, classifications, taxa, conf_limit=0.05, sum_atol=1e-4)
+    assert_classifier_payload(
+        probs, classifications, taxa, conf_limit=0.05, sum_atol=1e-4
+    )
     _assert_ordinary_tensor(probs)
 
 
@@ -1050,14 +1271,25 @@ def test_load_model_builds_yolo_models(yolo_weights, tmp_path):
         "conf_limit": 0.05,
         "classes": placeholder_taxa(1000),
     }
-    assert type(load_model(_write_config(tmp_path / "det.yaml", detector_config))) is YoloDetector
-    assert type(load_model(_write_config(tmp_path / "cls.yaml", classifier_config))) is YoloClassifier
+    assert (
+        type(load_model(_write_config(tmp_path / "det.yaml", detector_config)))
+        is YoloDetector
+    )
+    assert (
+        type(load_model(_write_config(tmp_path / "cls.yaml", classifier_config)))
+        is YoloClassifier
+    )
 
 
 def test_yolo_weights_of_the_wrong_task_raise(yolo_weights):
     """Classifier weights for a detector (and vice versa) are rejected at construction."""
     with pytest.raises(ValueError, match="classify"):
-        YoloDetector(info=INFO, model_path=yolo_weights("yolo26n-cls.pt"), preprocessing={}, conf_limit=0.25)
+        YoloDetector(
+            info=INFO,
+            model_path=yolo_weights("yolo26n-cls.pt"),
+            preprocessing={},
+            conf_limit=0.25,
+        )
     with pytest.raises(ValueError, match="detect"):
         YoloClassifier(
             info=INFO,
@@ -1127,7 +1359,9 @@ def make_speciesnet_stub(detections: list[dict]):
 
         def predict(self, filepath, img):
             """Return the configured detections, sorted by confidence like the SDK."""
-            assert isinstance(img, Preprocessed), "predict must get the output of preprocess"
+            assert isinstance(img, Preprocessed), (
+                "predict must get the output of preprocess"
+            )
             self.filepaths.append(filepath)
             ordered = sorted(detections, key=lambda d: d["conf"], reverse=True)
             return {"filepath": filepath, "detections": [dict(d) for d in ordered]}
@@ -1168,22 +1402,36 @@ def sdk_detections(draw):
 
 
 @PROPERTY_SETTINGS
-@given(detections=sdk_detections(), conf_limit=st.floats(min_value=SPECIESNET_FLOOR_F32, max_value=1.0, width=32))
-def test_speciesnet_returns_labelled_boxes_as_xyxy(colour_images, detections, conf_limit):
+@given(
+    detections=sdk_detections(),
+    conf_limit=st.floats(min_value=SPECIESNET_FLOOR_F32, max_value=1.0, width=32),
+)
+def test_speciesnet_returns_labelled_boxes_as_xyxy(
+    colour_images, detections, conf_limit
+):
     """All boxes >= conf_limit survive with their SDK label, converted from xywh to xyxy,
     sorted by score, and within the image."""
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr("ml_pipeline.models.model.SpeciesNetDetector", make_speciesnet_stub(detections))
+        patch.setattr(
+            "ml_pipeline.models.model.SpeciesNetDetector",
+            make_speciesnet_stub(detections),
+        )
         model = SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=conf_limit)
         scores, result = model.predict(colour_images[0])
 
-    expected = sorted((d for d in detections if d["conf"] >= conf_limit), key=lambda d: d["conf"], reverse=True)
+    expected = sorted(
+        (d for d in detections if d["conf"] >= conf_limit),
+        key=lambda d: d["conf"],
+        reverse=True,
+    )
     assert scores.tolist() == pytest.approx([d["conf"] for d in expected])
     assert [d.detected_class for d in result] == [d["label"] for d in expected]
     for detection, sdk in zip(result, expected):
         x, y, w, h = sdk["bbox"]
         box = detection.bbox
-        assert (box.x_min, box.y_min, box.x_max, box.y_max) == pytest.approx((x, y, x + w, y + h))
+        assert (box.x_min, box.y_min, box.x_max, box.y_max) == pytest.approx(
+            (x, y, x + w, y + h)
+        )
         assert -1e-9 <= box.x_min <= box.x_max <= 1.0 + 1e-9
         assert -1e-9 <= box.y_min <= box.y_max <= 1.0 + 1e-9
         assert detection.classifications == []
@@ -1206,7 +1454,10 @@ def speciesnet_stub(monkeypatch):
 def test_model_without_bundle_gets_a_default_card(speciesnet_stub):
     """Models without a bundle README get a card built from their info and weights."""
     model = SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.1)
-    assert model.card == f"# tiny-model\n\nVersion: 0\n\ntest model\n\nWeights: {model.weights}\n"
+    assert (
+        model.card
+        == f"# tiny-model\n\nVersion: 0\n\ntest model\n\nWeights: {model.weights}\n"
+    )
 
 
 def test_speciesnet_label_set():
@@ -1225,7 +1476,9 @@ def test_speciesnet_keeps_human_and_vehicle(speciesnet_stub, colour_images):
 
 def test_speciesnet_label_map(speciesnet_stub, colour_images):
     """label_map renames SDK labels like any other detector's."""
-    model = SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.1, label_map={"human": "person"})
+    model = SpeciesnetDetector(
+        info=INFO, preprocessing={}, conf_limit=0.1, label_map={"human": "person"}
+    )
     _, detections = model.predict(colour_images[0])
     assert [d.detected_class for d in detections] == ["person", "animal", "vehicle"]
 
@@ -1233,7 +1486,9 @@ def test_speciesnet_label_map(speciesnet_stub, colour_images):
 def test_speciesnet_label_map_with_unknown_label_raises(speciesnet_stub):
     """Only animal, human and vehicle can be mapped."""
     with pytest.raises(ValueError, match="person"):
-        SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.1, label_map={"person": "human"})
+        SpeciesnetDetector(
+            info=INFO, preprocessing={}, conf_limit=0.1, label_map={"person": "human"}
+        )
 
 
 def test_speciesnet_gets_a_placeholder_filepath(speciesnet_stub, colour_images):
@@ -1251,10 +1506,14 @@ def test_speciesnet_defaults_to_v403b(speciesnet_stub):
     assert speciesnet_stub.instances[-1].model_name == SPECIESNET_V403B
 
 
-@pytest.mark.parametrize("model_path", ["./models/speciesnet/", "kaggle:google/speciesnet/pyTorch/v4.0.3a/1"])
+@pytest.mark.parametrize(
+    "model_path", ["./models/speciesnet/", "kaggle:google/speciesnet/pyTorch/v4.0.3a/1"]
+)
 def test_speciesnet_passes_model_path_unchanged(speciesnet_stub, model_path):
     """Local folders and Kaggle ids reach the SDK exactly as configured."""
-    SpeciesnetDetector(info=INFO, model_path=model_path, preprocessing={}, conf_limit=0.1)
+    SpeciesnetDetector(
+        info=INFO, model_path=model_path, preprocessing={}, conf_limit=0.1
+    )
     assert speciesnet_stub.instances[-1].model_name == model_path
 
 
@@ -1271,12 +1530,19 @@ def test_speciesnet_hub_download_not_implemented(speciesnet_stub, hub_stub):
     """hf_repo/hf_filename fetch one file, but a SpeciesNet model is a folder."""
     with pytest.raises(NotImplementedError):
         SpeciesnetDetector(
-            info=INFO, hf_repo="org/speciesnet", hf_filename="model.pt", preprocessing={}, conf_limit=0.1
+            info=INFO,
+            hf_repo="org/speciesnet",
+            hf_filename="model.pt",
+            preprocessing={},
+            conf_limit=0.1,
         )
     assert hub_stub == []
 
 
-@pytest.mark.parametrize("bad_args", [{"preprocessing": {"resize": {"size": [16, 16]}}}, {"conf_limit": 0.005}])
+@pytest.mark.parametrize(
+    "bad_args",
+    [{"preprocessing": {"resize": {"size": [16, 16]}}}, {"conf_limit": 0.005}],
+)
 def test_speciesnet_invalid_settings_raise(speciesnet_stub, bad_args):
     """SpeciesNet preprocesses itself and has a 0.01 score floor."""
     kwargs = {"info": INFO, "preprocessing": {}, "conf_limit": 0.1} | bad_args
@@ -1315,7 +1581,10 @@ def test_speciesnet_accepts_empty_preprocessing(speciesnet_stub, preprocessing):
 
 def test_speciesnet_weights_name_the_default_model(speciesnet_stub):
     """Without model_path, the weights are the pinned default Kaggle model."""
-    assert SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.1).weights == SPECIESNET_V403B
+    assert (
+        SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.1).weights
+        == SPECIESNET_V403B
+    )
 
 
 # ------------------------------------------------------- SpeciesNet classifier (stub)
@@ -1329,7 +1598,12 @@ SPECIESNET_LABELS = [
     "u3;mammalia;rodentia;sciuridae;;;sciuridae family",
     "u4;aves;passeriformes;;;;",
 ]
-SCIURIDAE = Taxon(class_name="mammalia", order="rodentia", family="sciuridae", common_name="sciuridae family")
+SCIURIDAE = Taxon(
+    class_name="mammalia",
+    order="rodentia",
+    family="sciuridae",
+    common_name="sciuridae family",
+)
 SPECIESNET_TAXA = [
     SCIURIDAE,
     Taxon(
@@ -1349,7 +1623,9 @@ SPECIESNET_SCORES = [0.15, 0.4, 0.05, 0.3, 0.1]
 
 
 def make_speciesnet_classifier_stub(
-    model_type: str = "always_crop", labels: list[str] | None = None, scores: list[float] | None = None
+    model_type: str = "always_crop",
+    labels: list[str] | None = None,
+    scores: list[float] | None = None,
 ):
     """Create a stand-in for `speciesnet.classifier.SpeciesNetClassifier`.
 
@@ -1379,7 +1655,13 @@ def make_speciesnet_classifier_stub(
     class StubSpeciesNetClassifier:
         """Stand-in for the SDK classifier component."""
 
-        def __init__(self, model_name, target_species_txt=None, device=None, force_model_download=False):
+        def __init__(
+            self,
+            model_name,
+            target_species_txt=None,
+            device=None,
+            force_model_download=False,
+        ):
             self.model_name = model_name
             self.device = device
             self.model_info = StubModelInfo()
@@ -1403,8 +1685,14 @@ def make_speciesnet_classifier_stub(
             order = sorted(range(len(labels)), key=lambda i: scores[i], reverse=True)
             if num_classes is not None:
                 order = order[:num_classes]
-            classification = {"classes": [labels[i] for i in order], "scores": [scores[i] for i in order]}
-            return {"filepath": filepath, "classifications_list": [classification for _ in imgs]}
+            classification = {
+                "classes": [labels[i] for i in order],
+                "scores": [scores[i] for i in order],
+            }
+            return {
+                "filepath": filepath,
+                "classifications_list": [classification for _ in imgs],
+            }
 
     StubSpeciesNetClassifier.instances = instances
     return StubSpeciesNetClassifier
@@ -1424,20 +1712,28 @@ def make_speciesnet_classifier(**overrides) -> SpeciesnetClassifier:
     return SpeciesnetClassifier(**kwargs)
 
 
-def test_speciesnet_classifier_taxonomy_comes_from_the_labels(speciesnet_classifier_stub):
+def test_speciesnet_classifier_taxonomy_comes_from_the_labels(
+    speciesnet_classifier_stub,
+):
     """Each label line becomes a Taxon; empty fields (no genus, no common name, no taxonomy at
     all) are None."""
     assert make_speciesnet_classifier().classes == SPECIESNET_TAXA
 
 
-def test_speciesnet_classifier_returns_probabilities_in_label_order(speciesnet_classifier_stub, colour_images):
+def test_speciesnet_classifier_returns_probabilities_in_label_order(
+    speciesnet_classifier_stub, colour_images
+):
     """The probability vector follows the label index, not the SDK's score order, also for labels
     that differ only in their uuid; the payload holds the classes >= conf_limit, sorted, with
     their taxonomy."""
-    probs, classifications = make_speciesnet_classifier(conf_limit=0.1).predict(colour_images[0])
+    probs, classifications = make_speciesnet_classifier(conf_limit=0.1).predict(
+        colour_images[0]
+    )
 
     assert probs.tolist() == pytest.approx(SPECIESNET_SCORES)
-    assert [c.confidence for c in classifications] == pytest.approx([0.4, 0.3, 0.15, 0.1])
+    assert [c.confidence for c in classifications] == pytest.approx(
+        [0.4, 0.3, 0.15, 0.1]
+    )
     assert [c.model_dump(exclude={"confidence"}) for c in classifications] == [
         SPECIESNET_TAXA[1].model_dump(),
         SCIURIDAE.model_dump(),
@@ -1451,14 +1747,21 @@ def test_speciesnet_classifier_returns_probabilities_in_label_order(speciesnet_c
 def labelled_scores(draw):
     """SDK label lines (unique uuids, taxa repeating so some differ only by uuid) and float32 scores."""
     count = draw(st.integers(min_value=1, max_value=8))
-    labels = [f"u{i};mammalia;rodentia;muridae;genus{i % 3};;name{i % 3}" for i in range(count)]
-    scores = draw(st.lists(st.floats(0.0, 1.0, width=32), min_size=count, max_size=count))
+    labels = [
+        f"u{i};mammalia;rodentia;muridae;genus{i % 3};;name{i % 3}"
+        for i in range(count)
+    ]
+    scores = draw(
+        st.lists(st.floats(0.0, 1.0, width=32), min_size=count, max_size=count)
+    )
     return labels, scores
 
 
 @PROPERTY_SETTINGS
 @given(case=labelled_scores(), conf_limit=st.floats(0.0, 1.0, width=32))
-def test_speciesnet_classifier_reorders_and_filters_any_scores(colour_images, case, conf_limit):
+def test_speciesnet_classifier_reorders_and_filters_any_scores(
+    colour_images, case, conf_limit
+):
     """For any labels and scores (ties included): the probability vector is the scores in label
     order; if any score passes conf_limit, the classifications are exactly the scores >=
     conf_limit, descending, each with the taxonomy of its own label, otherwise only rolled-up
@@ -1470,7 +1773,9 @@ def test_speciesnet_classifier_reorders_and_filters_any_scores(colour_images, ca
             "ml_pipeline.models.model.SpeciesNetClassifier",
             make_speciesnet_classifier_stub(labels=labels, scores=scores),
         )
-        probs, classifications = make_speciesnet_classifier(conf_limit=conf_limit).predict(colour_images[0])
+        probs, classifications = make_speciesnet_classifier(
+            conf_limit=conf_limit
+        ).predict(colour_images[0])
 
     assert probs.tolist() == pytest.approx(scores)
     expected = sorted((score for score in scores if score >= conf_limit), reverse=True)
@@ -1478,9 +1783,13 @@ def test_speciesnet_classifier_reorders_and_filters_any_scores(colour_images, ca
         assert [c.confidence for c in classifications] == pytest.approx(expected)
         # taxonomy per label (as a multiset: the order between tied scores is open)
         expected_pairs = sorted(
-            (label.split(";")[4], score) for label, score in zip(labels, scores) if score >= conf_limit
+            (label.split(";")[4], score)
+            for label, score in zip(labels, scores)
+            if score >= conf_limit
         )
-        assert sorted((c.genus, c.confidence) for c in classifications) == pytest.approx(expected_pairs)
+        assert sorted(
+            (c.genus, c.confidence) for c in classifications
+        ) == pytest.approx(expected_pairs)
     else:
         confidences = [c.confidence for c in classifications]
         assert confidences == sorted(confidences, reverse=True)
@@ -1492,7 +1801,11 @@ def test_speciesnet_classifier_reorders_and_filters_any_scores(colour_images, ca
     ("conf_limit", "taxon", "confidence"),
     [
         # the two family-level sciuridae classes pass together
-        (0.42, Taxon(class_name="mammalia", order="rodentia", family="sciuridae"), 0.45),
+        (
+            0.42,
+            Taxon(class_name="mammalia", order="rodentia", family="sciuridae"),
+            0.45,
+        ),
         # only with the muridae species, one level further up
         (0.5, Taxon(class_name="mammalia", order="rodentia"), 0.85),
     ],
@@ -1502,7 +1815,9 @@ def test_speciesnet_classifier_rolls_up_when_no_class_passes(
     speciesnet_classifier_stub, colour_images, conf_limit, taxon, confidence
 ):
     """No label passes on its own: the label taxonomy is summed upward; the probabilities stay raw."""
-    probs, classifications = make_speciesnet_classifier(conf_limit=conf_limit).predict(colour_images[0])
+    probs, classifications = make_speciesnet_classifier(conf_limit=conf_limit).predict(
+        colour_images[0]
+    )
 
     assert probs.tolist() == pytest.approx(SPECIESNET_SCORES)
     (rolled_up,) = classifications
@@ -1512,39 +1827,63 @@ def test_speciesnet_classifier_rolls_up_when_no_class_passes(
 
 def _label_line(index: int, taxon: Taxon) -> str:
     """The SDK label line of a taxon (which has no kingdom or phylum field)."""
-    fields = (taxon.class_name, taxon.order, taxon.family, taxon.genus, taxon.species, taxon.common_name)
+    fields = (
+        taxon.class_name,
+        taxon.order,
+        taxon.family,
+        taxon.genus,
+        taxon.species,
+        taxon.common_name,
+    )
     return ";".join([f"u{index}", *(field or "" for field in fields)])
 
 
 @PROPERTY_SETTINGS
 @given(case=weighted_taxa(), data=st.data())
-def test_speciesnet_classifier_reports_passing_classes_or_one_higher_level(colour_images, case, data):
+def test_speciesnet_classifier_reports_passing_classes_or_one_higher_level(
+    colour_images, case, data
+):
     """For any gap-free hierarchy and normalised probabilities: if classes pass conf_limit, they
     are the result, as without a rollup; otherwise all entries pass it and share one rank depth."""
     drawn_taxa, weights = case
-    taxa = [taxon.model_copy(update={"kingdom": None, "phylum": None}) for taxon in drawn_taxa]
+    taxa = [
+        taxon.model_copy(update={"kingdom": None, "phylum": None})
+        for taxon in drawn_taxa
+    ]
     labels = [_label_line(index, taxon) for index, taxon in enumerate(taxa)]
     total = sum(weights)
-    conf_limit = (data.draw(st.integers(0, total - 1), label="limit weight") + 0.5) / total
+    conf_limit = (
+        data.draw(st.integers(0, total - 1), label="limit weight") + 0.5
+    ) / total
     scores = probability_vector(weights).tolist()
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(
             "ml_pipeline.models.model.SpeciesNetClassifier",
             make_speciesnet_classifier_stub(labels=labels, scores=scores),
         )
-        _, classifications = make_speciesnet_classifier(conf_limit=conf_limit).predict(colour_images[0])
+        _, classifications = make_speciesnet_classifier(conf_limit=conf_limit).predict(
+            colour_images[0]
+        )
 
     # stable sort: equal probabilities keep class-index order
-    passing = sorted((i for i, score in enumerate(scores) if score >= conf_limit), key=lambda i: -scores[i])
+    passing = sorted(
+        (i for i, score in enumerate(scores) if score >= conf_limit),
+        key=lambda i: -scores[i],
+    )
     if passing:
-        assert classifications == [Classification(**taxa[i].model_dump(), confidence=scores[i]) for i in passing]
+        assert classifications == [
+            Classification(**taxa[i].model_dump(), confidence=scores[i])
+            for i in passing
+        ]
     else:
         assert_rolled_up_passes(classifications, conf_limit)
         assert len({deepest_rank(c) for c in classifications}) <= 1
         assert all(c.species is None and c.common_name is None for c in classifications)
 
 
-def test_speciesnet_classifier_asks_for_all_classes_of_the_whole_crop(speciesnet_classifier_stub, colour_images):
+def test_speciesnet_classifier_asks_for_all_classes_of_the_whole_crop(
+    speciesnet_classifier_stub, colour_images
+):
     """The SDK gets the whole crop as its only box, every class's score, and the placeholder
     filepath (models receive no paths)."""
     make_speciesnet_classifier().predict(colour_images[0])
@@ -1556,7 +1895,9 @@ def test_speciesnet_classifier_asks_for_all_classes_of_the_whole_crop(speciesnet
     assert sdk.filepaths == [SpeciesnetClassifier.SDK_FILEPATH_PLACEHOLDER]
 
 
-def test_speciesnet_classifier_runs_on_cpu_with_the_default_model(speciesnet_classifier_stub):
+def test_speciesnet_classifier_runs_on_cpu_with_the_default_model(
+    speciesnet_classifier_stub,
+):
     """The SDK gets device="cpu" and, without model_path, the pinned v4.0.3a crop classifier."""
     model = make_speciesnet_classifier()
     sdk = speciesnet_classifier_stub.instances[-1]
@@ -1587,7 +1928,9 @@ def test_speciesnet_classifier_rejects_duplicate_label_lines(monkeypatch):
     duplicated = "u0;mammalia;rodentia;muridae;rattus;rattus;house rat"
     monkeypatch.setattr(
         "ml_pipeline.models.model.SpeciesNetClassifier",
-        make_speciesnet_classifier_stub(labels=[duplicated, duplicated], scores=[0.5, 0.5]),
+        make_speciesnet_classifier_stub(
+            labels=[duplicated, duplicated], scores=[0.5, 0.5]
+        ),
     )
     with pytest.raises(ValueError, match="unique"):
         make_speciesnet_classifier()
@@ -1598,7 +1941,10 @@ def test_speciesnet_classifier_rejects_a_taxonomy_gap(monkeypatch):
     and the missing rank."""
     monkeypatch.setattr(
         "ml_pipeline.models.model.SpeciesNetClassifier",
-        make_speciesnet_classifier_stub(labels=["u0;;;;;;blank", "u1;mammalia;rodentia;;rattus;;"], scores=[0.5, 0.5]),
+        make_speciesnet_classifier_stub(
+            labels=["u0;;;;;;blank", "u1;mammalia;rodentia;;rattus;;"],
+            scores=[0.5, 0.5],
+        ),
     )
     with pytest.raises(ValueError, match=r"\bfamily\b") as raised:
         make_speciesnet_classifier()
@@ -1613,11 +1959,16 @@ def _incomplete_info_json(*args, **kwargs):
 @pytest.mark.parametrize(
     ("sdk_class", "make_model"),
     [
-        ("SpeciesNetDetector", lambda: SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.1)),
+        (
+            "SpeciesNetDetector",
+            lambda: SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.1),
+        ),
         ("SpeciesNetClassifier", make_speciesnet_classifier),
     ],
 )
-def test_speciesnet_with_incomplete_info_json_raises_value_error(monkeypatch, sdk_class, make_model):
+def test_speciesnet_with_incomplete_info_json_raises_value_error(
+    monkeypatch, sdk_class, make_model
+):
     """A SpeciesNet model folder with an incomplete info.json is an invalid config (ValueError)."""
     monkeypatch.setattr(f"ml_pipeline.models.model.{sdk_class}", _incomplete_info_json)
     with pytest.raises(ValueError, match="info.json"):
@@ -1626,12 +1977,19 @@ def test_speciesnet_with_incomplete_info_json_raises_value_error(monkeypatch, sd
 
 def test_speciesnet_classifier_rejects_whole_image_models(monkeypatch):
     """A `full_image` model (v4.0.3b) expects whole images, not crops: rejected at construction."""
-    monkeypatch.setattr("ml_pipeline.models.model.SpeciesNetClassifier", make_speciesnet_classifier_stub("full_image"))
+    monkeypatch.setattr(
+        "ml_pipeline.models.model.SpeciesNetClassifier",
+        make_speciesnet_classifier_stub("full_image"),
+    )
     with pytest.raises(ValueError, match="full_image"):
-        make_speciesnet_classifier(model_path="kaggle:google/speciesnet/pyTorch/v4.0.3b/1")
+        make_speciesnet_classifier(
+            model_path="kaggle:google/speciesnet/pyTorch/v4.0.3b/1"
+        )
 
 
-def test_speciesnet_classifier_hub_download_not_implemented(speciesnet_classifier_stub, hub_stub):
+def test_speciesnet_classifier_hub_download_not_implemented(
+    speciesnet_classifier_stub, hub_stub
+):
     """hf_repo/hf_filename fetch one file, but a SpeciesNet model is a folder."""
     with pytest.raises(NotImplementedError):
         make_speciesnet_classifier(hf_repo="org/speciesnet", hf_filename="model.pt")
@@ -1646,17 +2004,29 @@ def test_speciesnet_classifier_hub_download_not_implemented(speciesnet_classifie
         ({"conf_limit": 1.5}, ValueError),
     ],
 )
-def test_speciesnet_classifier_invalid_settings_raise(speciesnet_classifier_stub, bad_args, error):
+def test_speciesnet_classifier_invalid_settings_raise(
+    speciesnet_classifier_stub, bad_args, error
+):
     """SpeciesNet preprocesses itself and brings its own taxonomy; checked before loading."""
     with pytest.raises(error):
         make_speciesnet_classifier(**bad_args)
     assert speciesnet_classifier_stub.instances == []
 
 
-def test_load_model_builds_the_speciesnet_classifier(speciesnet_classifier_stub, tmp_path):
+def test_load_model_builds_the_speciesnet_classifier(
+    speciesnet_classifier_stub, tmp_path
+):
     """`type: SpeciesnetClassifier` builds the SDK-backed classifier."""
-    config = {"type": "SpeciesnetClassifier", "info": INFO, "preprocessing": {}, "conf_limit": 0.05}
-    assert type(load_model(_write_config(tmp_path / "speciesnet_cls.yaml", config))) is SpeciesnetClassifier
+    config = {
+        "type": "SpeciesnetClassifier",
+        "info": INFO,
+        "preprocessing": {},
+        "conf_limit": 0.05,
+    }
+    assert (
+        type(load_model(_write_config(tmp_path / "speciesnet_cls.yaml", config)))
+        is SpeciesnetClassifier
+    )
 
 
 # -------------------------------------------------------- SpeciesNet (real, opt-in)
@@ -1675,7 +2045,9 @@ def test_real_speciesnet_detects_rodent_and_people(ultralytics_images):
     if "SPECIESNET_MODEL" in os.environ:
         model_kwargs["model_path"] = os.environ["SPECIESNET_MODEL"]
 
-    model = SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.5, **model_kwargs)
+    model = SpeciesnetDetector(
+        info=INFO, preprocessing={}, conf_limit=0.5, **model_kwargs
+    )
     _, rodent = model.predict(_open_rgb(Path(__file__).parent / "data" / "rodent.jpg"))
     _, people = model.predict(_open_rgb(ultralytics_images["zidane"]))
 

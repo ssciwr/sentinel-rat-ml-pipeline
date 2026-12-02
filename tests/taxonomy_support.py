@@ -20,17 +20,23 @@ def gap_free_taxa(draw) -> Taxon:
     nodes, with any level as the first one they share."""
     fork = draw(st.integers(0, len(RANKS)))
     branch = draw(st.sampled_from("ab"))
-    names = [rank if index < fork else f"{rank} {branch}" for index, rank in enumerate(RANKS)]
+    names = [
+        rank if index < fork else f"{rank} {branch}" for index, rank in enumerate(RANKS)
+    ]
     top = draw(st.just(0) | st.integers(0, len(RANKS)))
     bottom = draw(st.just(len(RANKS)) | st.integers(top, len(RANKS)))
     common_name = draw(st.none() | st.just("common"))
-    return Taxon(**dict(zip(RANKS[top:bottom], names[top:bottom])), common_name=common_name)
+    return Taxon(
+        **dict(zip(RANKS[top:bottom], names[top:bottom])), common_name=common_name
+    )
 
 
 @st.composite
 def weighted_taxa(draw) -> tuple[list[Taxon], list[int]]:
     """Gap-free taxa of a classifier (at least two classes) and a positive integer weight each."""
-    classes = draw(st.lists(st.tuples(gap_free_taxa(), st.integers(1, 20)), min_size=2, max_size=8))
+    classes = draw(
+        st.lists(st.tuples(gap_free_taxa(), st.integers(1, 20)), min_size=2, max_size=8)
+    )
     return [taxon for taxon, _ in classes], [weight for _, weight in classes]
 
 
@@ -41,4 +47,6 @@ def probability_vector(weights: list[int]) -> torch.Tensor:
 
 def deepest_rank(taxon: Taxon) -> int:
     """Index in `RANKS` of a taxon's deepest known rank; raises ValueError for a rankless taxon."""
-    return max(index for index, rank in enumerate(RANKS) if getattr(taxon, rank) is not None)
+    return max(
+        index for index, rank in enumerate(RANKS) if getattr(taxon, rank) is not None
+    )

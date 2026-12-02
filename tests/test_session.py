@@ -9,7 +9,13 @@ from ml_pipeline.models.model import OnnxClassifier, OnnxDetector
 from ml_pipeline.schemas.analysis import ModelInfo
 from ml_pipeline.schemas.session import ClassifierCard, DetectorCard, SessionInfo
 from ml_pipeline.services.session import ModelConfig, Session
-from tests.service_support import CLASSIFIER_INFO, COLOUR_TAXA, DETECTOR_INFO, DETECTOR_LABELS, config_values
+from tests.service_support import (
+    CLASSIFIER_INFO,
+    COLOUR_TAXA,
+    DETECTOR_INFO,
+    DETECTOR_LABELS,
+    config_values,
+)
 
 
 def test_model_config_from_file_keeps_values_and_path(service_configs):
@@ -49,15 +55,24 @@ def test_session_holds_models_and_configs(service_session, service_configs):
 
 @pytest.mark.parametrize(
     ("detector_role", "classifier_role"),
-    [("detector", "detector"), ("classifier", "classifier"), ("classifier", "detector")],
+    [
+        ("detector", "detector"),
+        ("classifier", "classifier"),
+        ("classifier", "detector"),
+    ],
     ids=["detector_as_classifier", "classifier_as_detector", "swapped"],
 )
-def test_session_rejects_a_model_of_the_wrong_kind(service_configs, detector_role, classifier_role):
+def test_session_rejects_a_model_of_the_wrong_kind(
+    service_configs, detector_role, classifier_role
+):
     """Each role must get a model of its kind: a detector config as classifier, a classifier
     config as detector, or both swapped are TypeErrors."""
     paths = dict(zip(["detector", "classifier"], service_configs))
     with pytest.raises(TypeError):
-        Session.build(ModelConfig.from_file(paths[detector_role]), ModelConfig.from_file(paths[classifier_role]))
+        Session.build(
+            ModelConfig.from_file(paths[detector_role]),
+            ModelConfig.from_file(paths[classifier_role]),
+        )
 
 
 def test_wrong_kind_is_rejected_before_any_model_is_loaded(service_configs, tmp_path):
@@ -67,7 +82,10 @@ def test_wrong_kind_is_rejected_before_any_model_is_loaded(service_configs, tmp_
     classifier_values = config_values(detector_config)
     detector_values = classifier_values | {"bundle_path": str(tmp_path / "missing")}
     with pytest.raises(TypeError):
-        Session.build(ModelConfig.from_request(detector_values), ModelConfig.from_request(classifier_values))
+        Session.build(
+            ModelConfig.from_request(detector_values),
+            ModelConfig.from_request(classifier_values),
+        )
 
 
 def test_session_info_has_one_card_per_model(service_session, service_configs):
@@ -86,7 +104,9 @@ def test_session_info_has_one_card_per_model(service_session, service_configs):
         source=str(detector_config),
         conf_limit=0.5,
         weights=str(Path(config_values(detector_config)["bundle_path"]) / "model.onnx"),
-        card=(Path(config_values(detector_config)["bundle_path"]) / "README.md").read_text(),
+        card=(
+            Path(config_values(detector_config)["bundle_path"]) / "README.md"
+        ).read_text(),
         labels=DETECTOR_LABELS,
     )
     assert classifier_card == ClassifierCard(
@@ -95,8 +115,12 @@ def test_session_info_has_one_card_per_model(service_session, service_configs):
         info=ModelInfo(**CLASSIFIER_INFO),
         source=str(classifier_config),
         conf_limit=0.05,
-        weights=str(Path(config_values(classifier_config)["bundle_path"]) / "model.onnx"),
-        card=(Path(config_values(classifier_config)["bundle_path"]) / "README.md").read_text(),
+        weights=str(
+            Path(config_values(classifier_config)["bundle_path"]) / "model.onnx"
+        ),
+        card=(
+            Path(config_values(classifier_config)["bundle_path"]) / "README.md"
+        ).read_text(),
         num_classes=len(COLOUR_TAXA),
     )
 
@@ -106,7 +130,9 @@ def test_detector_card_shows_labels_after_label_map(service_configs):
     detector_config, classifier_config = service_configs
     values = config_values(detector_config) | {"label_map": {"human": "person"}}
 
-    session = Session.build(ModelConfig.from_request(values), ModelConfig.from_file(classifier_config))
+    session = Session.build(
+        ModelConfig.from_request(values), ModelConfig.from_file(classifier_config)
+    )
 
     detector_card = session.info().models[0]
     assert detector_card.labels == ["animal", "person"]
@@ -118,6 +144,8 @@ def test_detector_card_lists_merged_labels_once(service_configs):
     detector_config, classifier_config = service_configs
     values = config_values(detector_config) | {"label_map": {"human": "animal"}}
 
-    session = Session.build(ModelConfig.from_request(values), ModelConfig.from_file(classifier_config))
+    session = Session.build(
+        ModelConfig.from_request(values), ModelConfig.from_file(classifier_config)
+    )
 
     assert session.info().models[0].labels == ["animal"]

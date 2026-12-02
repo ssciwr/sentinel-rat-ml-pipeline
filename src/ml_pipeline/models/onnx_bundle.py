@@ -8,7 +8,15 @@ from typing import Annotated, Literal, Self
 import httpx2
 import yaml
 from huggingface_hub import hf_hub_download
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, NonNegativeInt, PositiveInt, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    NonNegativeInt,
+    PositiveInt,
+    model_validator,
+)
 
 from ml_pipeline.models.artifacts import WeightsDownloadError
 from ml_pipeline.schemas.analysis import ModelInfo, Taxon
@@ -75,21 +83,40 @@ class _Manifest(_ManifestRecord):
             or filename.as_posix() != self.model_file
             or filename.suffix != ".onnx"
         ):
-            raise ValueError("model_file must be a relative .onnx file within the bundle")
+            raise ValueError(
+                "model_file must be a relative .onnx file within the bundle"
+            )
 
         image = self.input.shape
-        if len(image) != 4 or image[0] not in (1, None) or image[1] != 3 or 0 in image[2:]:
-            raise ValueError("input shape must be [1 or null, 3, H, W] with positive or dynamic H and W")
+        if (
+            len(image) != 4
+            or image[0] not in (1, None)
+            or image[1] != 3
+            or 0 in image[2:]
+        ):
+            raise ValueError(
+                "input shape must be [1 or null, 3, H, W] with positive or dynamic H and W"
+            )
 
         output = self.output.shape
         if self.role == "classifier":
             if not all(isinstance(entry, Taxon) for entry in self.classes):
-                raise ValueError("classifier classes must be taxonomy entries in output order")
-            if len(output) != 2 or output[0] not in (1, None) or output[1] != len(self.classes):
-                raise ValueError("classifier output shape must be [1 or null, C] for the configured class count")
+                raise ValueError(
+                    "classifier classes must be taxonomy entries in output order"
+                )
+            if (
+                len(output) != 2
+                or output[0] not in (1, None)
+                or output[1] != len(self.classes)
+            ):
+                raise ValueError(
+                    "classifier output shape must be [1 or null, C] for the configured class count"
+                )
         else:
             if not all(isinstance(entry, str) for entry in self.classes):
-                raise ValueError("detector classes must be label strings in output order")
+                raise ValueError(
+                    "detector classes must be label strings in output order"
+                )
             if len(output) != 3 or output[0] not in (1, None) or output[2] != 6:
                 raise ValueError("detector output shape must be [1 or null, K, 6]")
         return self
@@ -104,17 +131,26 @@ class _BundleSource:
     revision: str | None
 
     @classmethod
-    def select(cls, local: str | Path | None, repo: str | None, revision: str | None) -> Self:
+    def select(
+        cls, local: str | Path | None, repo: str | None, revision: str | None
+    ) -> Self:
         """Require exactly one source and a full immutable revision for the Hub."""
         if local is not None:
             if repo is not None or revision is not None:
-                raise ValueError("give either bundle_path or hf_repo and hf_revision, not both")
+                raise ValueError(
+                    "give either bundle_path or hf_repo and hf_revision, not both"
+                )
             return cls(local=Path(local), repo=None, revision=None)
 
         if not isinstance(repo, str) or not repo:
             raise ValueError("give bundle_path or hf_repo and hf_revision")
-        if not isinstance(revision, str) or re.fullmatch(r"[0-9a-fA-F]{40}", revision) is None:
-            raise ValueError("hf_revision must be a full 40-character Hugging Face commit hash")
+        if (
+            not isinstance(revision, str)
+            or re.fullmatch(r"[0-9a-fA-F]{40}", revision) is None
+        ):
+            raise ValueError(
+                "hf_revision must be a full 40-character Hugging Face commit hash"
+            )
         return cls(local=None, repo=repo, revision=revision.lower())
 
     def file(self, filename: str) -> Path:
@@ -123,16 +159,24 @@ class _BundleSource:
             root = self.local.resolve()
             candidate = root / filename
             if not candidate.resolve().is_relative_to(root):
-                raise ValueError(f"bundle file {filename!r} resolves outside {self.local}")
+                raise ValueError(
+                    f"bundle file {filename!r} resolves outside {self.local}"
+                )
             if not candidate.is_file():
                 raise FileNotFoundError(f"bundle file not found: {candidate}")
             return candidate
 
         try:
             # Hub snapshot paths can be symlinks to their immutable cache blobs.
-            return Path(hf_hub_download(repo_id=self.repo, filename=filename, revision=self.revision))
+            return Path(
+                hf_hub_download(
+                    repo_id=self.repo, filename=filename, revision=self.revision
+                )
+            )
         except (OSError, httpx2.HTTPError) as error:
-            raise WeightsDownloadError(f"cannot download {filename!r} from {self.describe(filename)}: {error}") from error
+            raise WeightsDownloadError(
+                f"cannot download {filename!r} from {self.describe(filename)}: {error}"
+            ) from error
 
     def describe(self, filename: str) -> str:
         """Name the graph location for the session response."""
@@ -185,12 +229,21 @@ class OnnxBundle:
         source = _BundleSource.select(bundle_path, hf_repo, hf_revision)
         manifest_path = source.file("config.yaml")
         try:
-            manifest = _Manifest.model_validate(yaml.safe_load(manifest_path.read_text(encoding="utf-8")))
+            manifest = _Manifest.model_validate(
+                yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+            )
         except yaml.YAMLError as error:
             raise ValueError(f"invalid ONNX bundle config.yaml: {error}") from error
 
         if manifest.role != role:
-            raise ValueError(f"the {role} deployment needs a {role} bundle, got {manifest.role}")
+            raise ValueError(
+                f"the {role} deployment needs a {role} bundle, got {manifest.role}"
+            )
 
         card = source.file("README.md").read_text(encoding="utf-8")
-        return cls(manifest, source.file(manifest.model_file), source.describe(manifest.model_file), card)
+        return cls(
+            manifest,
+            source.file(manifest.model_file),
+            source.describe(manifest.model_file),
+            card,
+        )

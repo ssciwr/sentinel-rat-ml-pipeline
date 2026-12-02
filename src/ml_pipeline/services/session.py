@@ -9,7 +9,13 @@ from typing import Any, Self
 import yaml
 
 from ml_pipeline.config import settings
-from ml_pipeline.models.model import ClassifierBase, DetectorBase, build_model, model_class_of, read_config
+from ml_pipeline.models.model import (
+    ClassifierBase,
+    DetectorBase,
+    build_model,
+    model_class_of,
+    read_config,
+)
 from ml_pipeline.schemas.session import ClassifierCard, DetectorCard, SessionInfo
 
 
@@ -81,7 +87,9 @@ class Session:
     created_at: datetime
 
     @classmethod
-    def build(cls, detector_config: ModelConfig, classifier_config: ModelConfig) -> Self:
+    def build(
+        cls, detector_config: ModelConfig, classifier_config: ModelConfig
+    ) -> Self:
         """Build both models.
 
         Both configs' model kinds are checked before either model is loaded, so a swapped config
@@ -136,18 +144,23 @@ class Session:
             card=self.classifier.card,
             num_classes=len(self.classifier.classes),
         )
-        return SessionInfo(created_at=self.created_at, models=[detector_card, classifier_card])
+        return SessionInfo(
+            created_at=self.created_at, models=[detector_card, classifier_card]
+        )
 
 
 def _check_kind(config: ModelConfig, kind: type, role: str) -> None:
     """Raise TypeError unless the config's `type` names a model of the given kind."""
     model_class = model_class_of(config.values)
     if not issubclass(model_class, kind):
-        raise TypeError(f"the {role} config names a {model_class.__name__}, which is not a {role}")
+        raise TypeError(
+            f"the {role} config names a {model_class.__name__}, which is not a {role}"
+        )
 
 
 def build_session(
-    detector_values: Mapping[str, Any] | None = None, classifier_values: Mapping[str, Any] | None = None
+    detector_values: Mapping[str, Any] | None = None,
+    classifier_values: Mapping[str, Any] | None = None,
 ) -> Session:
     """Build a session from uploaded configs; a role without one uses its env setting.
 
@@ -175,7 +188,9 @@ def build_session(
         raise SessionConfigError(f"{type(error).__name__}: {error}") from error
 
 
-def _uploaded_or_env_config(uploaded: Mapping[str, Any] | None, variable: str) -> ModelConfig:
+def _uploaded_or_env_config(
+    uploaded: Mapping[str, Any] | None, variable: str
+) -> ModelConfig:
     """The uploaded config of a role, or the config file named by the role's env setting.
 
     Args:
@@ -190,10 +205,14 @@ def _uploaded_or_env_config(uploaded: Mapping[str, Any] | None, variable: str) -
         return ModelConfig.from_request(uploaded)
     path = getattr(settings, variable)
     if path is None:
-        raise SessionConfigError(f"no model configured: set the {variable} environment variable to a model config file")
+        raise SessionConfigError(
+            f"no model configured: set the {variable} environment variable to a model config file"
+        )
     try:
         return ModelConfig.from_file(path)
     except (OSError, ValueError, TypeError, yaml.YAMLError) as error:
         # anticipated: the configured file is missing, unreadable, not UTF-8 text (UnicodeDecodeError
         # is a ValueError) or not a YAML mapping
-        raise SessionConfigError(f"{variable}={path}: {type(error).__name__}: {error}") from error
+        raise SessionConfigError(
+            f"{variable}={path}: {type(error).__name__}: {error}"
+        ) from error

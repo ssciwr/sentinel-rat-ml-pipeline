@@ -9,7 +9,12 @@ from hypothesis import strategies as st
 from pydantic import ValidationError
 
 from ml_pipeline.schemas.analysis import Classification, Taxon
-from ml_pipeline.schemas.session import ClassifierCard, DetectorCard, SessionInfo, SessionRequest
+from ml_pipeline.schemas.session import (
+    ClassifierCard,
+    DetectorCard,
+    SessionInfo,
+    SessionRequest,
+)
 
 BROWN_RAT = {
     "kingdom": "Animalia",
@@ -26,7 +31,9 @@ BROWN_RAT = {
 def test_taxon_genus_is_optional():
     """Family/order-level classes (and labels without taxonomy) have no genus."""
     assert Taxon(family="Sciuridae", common_name="sciuridae family").genus is None
-    assert Taxon(common_name="blank").model_dump(exclude={"common_name"}) == dict.fromkeys(
+    assert Taxon(common_name="blank").model_dump(
+        exclude={"common_name"}
+    ) == dict.fromkeys(
         ["kingdom", "phylum", "class_name", "order", "family", "genus", "species"]
     )
 
@@ -43,10 +50,14 @@ NAMES = st.text(alphabet=st.characters(categories=["L"]), min_size=1, max_size=8
 # no text at all: empty or whitespace only
 BLANKS = st.text(alphabet=" \t\n\r\f\v", max_size=6)
 # any subset of the fields, each a name or None (the others are missing)
-TAXON_VALUES = st.fixed_dictionaries({}, optional=dict.fromkeys(TAXON_FIELDS, NAMES | st.none()))
+TAXON_VALUES = st.fixed_dictionaries(
+    {}, optional=dict.fromkeys(TAXON_FIELDS, NAMES | st.none())
+)
 TAXON_TYPES = [
     pytest.param(Taxon, id="taxon"),
-    pytest.param(lambda **fields: Classification(confidence=0.5, **fields), id="classification"),
+    pytest.param(
+        lambda **fields: Classification(confidence=0.5, **fields), id="classification"
+    ),
 ]
 
 
@@ -70,7 +81,9 @@ def test_none_or_missing_taxon_fields_are_accepted(build, values):
     """Unknown ranks are None or absent; names are kept as given."""
     taxon = build(**values)
 
-    assert {field: getattr(taxon, field) for field in TAXON_FIELDS} == dict.fromkeys(TAXON_FIELDS) | values
+    assert {field: getattr(taxon, field) for field in TAXON_FIELDS} == dict.fromkeys(
+        TAXON_FIELDS
+    ) | values
 
 
 def test_classification_json_is_unchanged_by_taxon_base():
@@ -84,7 +97,9 @@ def test_classification_json_is_unchanged_by_taxon_base():
 
 def test_classification_without_genus_serialises_null():
     """A family-level classification keeps every key; genus is null."""
-    serialised = json.loads(Classification(family="Sciuridae", confidence=0.4).model_dump_json())
+    serialised = json.loads(
+        Classification(family="Sciuridae", confidence=0.4).model_dump_json()
+    )
     assert list(serialised) == [*BROWN_RAT, "confidence"]
     assert serialised["genus"] is None
 
@@ -97,8 +112,15 @@ CARD_FIELDS = {
     "weights": "kaggle:google/speciesnet/pyTorch/v4.0.3b/1",
     "card": "# speciesnet-detector\n",
 }
-DETECTOR_CARD = CARD_FIELDS | {"role": "detector", "labels": ["animal", "human", "vehicle"]}
-CLASSIFIER_CARD = CARD_FIELDS | {"type": "SpeciesnetClassifier", "role": "classifier", "num_classes": 2498}
+DETECTOR_CARD = CARD_FIELDS | {
+    "role": "detector",
+    "labels": ["animal", "human", "vehicle"],
+}
+CLASSIFIER_CARD = CARD_FIELDS | {
+    "type": "SpeciesnetClassifier",
+    "role": "classifier",
+    "num_classes": 2498,
+}
 
 
 def test_session_info_json_shape():
@@ -119,7 +141,10 @@ def test_session_info_json_shape():
 def test_session_info_parses_each_card_by_its_role():
     """Read back from JSON, each card becomes the card type its role names."""
     info = SessionInfo.model_validate(
-        {"created_at": "2026-11-18T12:00:00Z", "models": [DETECTOR_CARD, CLASSIFIER_CARD]}
+        {
+            "created_at": "2026-11-18T12:00:00Z",
+            "models": [DETECTOR_CARD, CLASSIFIER_CARD],
+        }
     )
     assert [type(card) for card in info.models] == [DetectorCard, ClassifierCard]
 
@@ -129,7 +154,8 @@ def test_session_info_parses_each_card_by_its_role():
     [
         CARD_FIELDS | {"role": "segmenter", "labels": ["animal"]},  # no such role
         CARD_FIELDS | {"role": "detector"},  # a detector card needs its labels
-        CARD_FIELDS | {"role": "classifier"},  # a classifier card needs its number of classes
+        CARD_FIELDS
+        | {"role": "classifier"},  # a classifier card needs its number of classes
         DETECTOR_CARD | {"num_classes": 3},  # a detector card has no number of classes
         CLASSIFIER_CARD | {"labels": ["animal"]},  # a classifier card has no labels
         CLASSIFIER_CARD | {"role": "detector"},  # role and fields must match
@@ -146,12 +172,17 @@ def test_session_info_parses_each_card_by_its_role():
 def test_invalid_model_cards_are_rejected(card):
     """A card's role is one of the two pipeline roles, and it carries exactly that role's fields."""
     with pytest.raises(ValidationError):
-        SessionInfo.model_validate({"created_at": "2026-11-18T12:00:00Z", "models": [card]})
+        SessionInfo.model_validate(
+            {"created_at": "2026-11-18T12:00:00Z", "models": [card]}
+        )
 
 
 @pytest.mark.parametrize(
     ("card_type", "card"),
-    [(DetectorCard, DETECTOR_CARD | {"role": "classifier"}), (ClassifierCard, CLASSIFIER_CARD | {"role": "detector"})],
+    [
+        (DetectorCard, DETECTOR_CARD | {"role": "classifier"}),
+        (ClassifierCard, CLASSIFIER_CARD | {"role": "detector"}),
+    ],
 )
 def test_model_card_role_is_fixed_by_its_type(card_type, card):
     """A detector card cannot claim the classifier role, nor the reverse."""
@@ -162,7 +193,9 @@ def test_model_card_role_is_fixed_by_its_type(card_type, card):
 def test_session_request_configs_are_optional_mappings():
     """Either role's config may be omitted; a given one must be a mapping."""
     assert SessionRequest().detector is None
-    assert SessionRequest(classifier={"type": "OnnxClassifier"}).classifier == {"type": "OnnxClassifier"}
+    assert SessionRequest(classifier={"type": "OnnxClassifier"}).classifier == {
+        "type": "OnnxClassifier"
+    }
     with pytest.raises(ValidationError):
         SessionRequest(detector=["type", "OnnxDetector"])
 

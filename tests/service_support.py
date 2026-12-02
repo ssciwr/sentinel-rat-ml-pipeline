@@ -10,13 +10,22 @@ between red and blue.
 import io
 import shutil
 from pathlib import Path
+
 import yaml
 from PIL import Image
 
 from tests import tiny_models
 
-DETECTOR_INFO = {"name": "tiny-detector", "version": "1", "description": "fixed animal and human boxes"}
-CLASSIFIER_INFO = {"name": "tiny-classifier", "version": "2", "description": "dominant colour"}
+DETECTOR_INFO = {
+    "name": "tiny-detector",
+    "version": "1",
+    "description": "fixed animal and human boxes",
+}
+CLASSIFIER_INFO = {
+    "name": "tiny-classifier",
+    "version": "2",
+    "description": "dominant colour",
+}
 
 DETECTOR_LABELS = ["animal", "human"]
 ANIMAL_BOX = {"x_min": 0.0, "y_min": 0.0, "x_max": 0.5, "y_max": 1.0}
@@ -57,7 +66,9 @@ def write_service_configs(directory: Path) -> tuple[Path, Path]:
     )
     return (
         _write_deployment(directory / "detector.yaml", detector, "OnnxDetector", 0.5),
-        _write_deployment(directory / "classifier.yaml", classifier, "OnnxClassifier", 0.05),
+        _write_deployment(
+            directory / "classifier.yaml", classifier, "OnnxClassifier", 0.05
+        ),
     )
 
 
@@ -72,20 +83,30 @@ def write_broken_detector_config(directory: Path) -> Path:
     """
     broken_rows = [[*ANIMAL_BOX.values(), 1.5, 0.0]]
     bundle = _detector_bundle(directory / "broken_detector", broken_rows)
-    return _write_deployment(directory / "broken_detector.yaml", bundle, "OnnxDetector", 0.5)
+    return _write_deployment(
+        directory / "broken_detector.yaml", bundle, "OnnxDetector", 0.5
+    )
 
 
 def _detector_bundle(path: Path, rows: list[list[float]]) -> Path:
     """Write a detector graph emitting the supplied decoded rows."""
     return tiny_models.write_constant_bundle(
-        path, role="detector", info=DETECTOR_INFO, classes=DETECTOR_LABELS, output=[rows]
+        path,
+        role="detector",
+        info=DETECTOR_INFO,
+        classes=DETECTOR_LABELS,
+        output=[rows],
     )
 
 
-def _write_deployment(path: Path, bundle: Path, model_type: str, conf_limit: float) -> Path:
+def _write_deployment(
+    path: Path, bundle: Path, model_type: str, conf_limit: float
+) -> Path:
     """Write the local deployment selector for an ONNX bundle."""
     path.write_text(
-        yaml.safe_dump({"type": model_type, "bundle_path": str(bundle), "conf_limit": conf_limit}),
+        yaml.safe_dump(
+            {"type": model_type, "bundle_path": str(bundle), "conf_limit": conf_limit}
+        ),
         encoding="utf-8",
     )
     return path
@@ -123,7 +144,9 @@ def write_truncated_jpeg(path: Path) -> Path:
         `path`.
     """
     buffer = io.BytesIO()
-    Image.effect_noise((64, 48), 50).convert("RGB").save(buffer, format="JPEG", quality=95)
+    Image.effect_noise((64, 48), 50).convert("RGB").save(
+        buffer, format="JPEG", quality=95
+    )
     data = buffer.getvalue()
     path.write_bytes(data[: len(data) // 2])
     return path
