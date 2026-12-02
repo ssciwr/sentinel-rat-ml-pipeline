@@ -37,7 +37,13 @@ from ultralytics.utils.downloads import GITHUB_ASSETS_NAMES
 
 from ml_pipeline.models.artifacts import WeightsDownloadError
 from ml_pipeline.models.rollup import TaxonomyRollup
-from ml_pipeline.schemas.analysis import BoundingBox, Classification, Detection, ModelInfo, Taxon
+from ml_pipeline.schemas.analysis import (
+    BoundingBox,
+    Classification,
+    Detection,
+    ModelInfo,
+    Taxon,
+)
 
 # Type checkers need the runner type without importing the native runtime at startup.
 if TYPE_CHECKING:
@@ -47,7 +53,9 @@ if TYPE_CHECKING:
 # ------------------------------------------------------------------ module helpers
 
 
-def build_transform(preprocessing: Mapping[str, Mapping[str, Any]] | None) -> v2.Transform:
+def build_transform(
+    preprocessing: Mapping[str, Mapping[str, Any]] | None,
+) -> v2.Transform:
     """Build a torchvision v2 pipeline from a `preprocessing` config node.
 
     The node maps transform names to keyword arguments, in application order, e.g.
@@ -70,18 +78,26 @@ def build_transform(preprocessing: Mapping[str, Mapping[str, Any]] | None) -> v2
     if preprocessing is None:
         return v2.Identity()
     if not isinstance(preprocessing, Mapping):
-        raise TypeError(f"preprocessing must be a mapping of transform names to kwargs, got {preprocessing!r}")
+        raise TypeError(
+            f"preprocessing must be a mapping of transform names to kwargs, got {preprocessing!r}"
+        )
 
     available = _available_transforms()
     transforms = []
     for name, kwargs in preprocessing.items():
         if not isinstance(name, str):
-            raise TypeError(f"transform names in preprocessing must be strings, got {name!r}")
+            raise TypeError(
+                f"transform names in preprocessing must be strings, got {name!r}"
+            )
         transform_class = available.get(_normalise_name(name))
         if transform_class is None:
-            raise ValueError(f"unknown torchvision v2 transform in preprocessing: {name!r}")
+            raise ValueError(
+                f"unknown torchvision v2 transform in preprocessing: {name!r}"
+            )
         if not isinstance(kwargs, Mapping):
-            raise TypeError(f"kwargs of transform {name!r} must be a mapping, got {kwargs!r}")
+            raise TypeError(
+                f"kwargs of transform {name!r} must be a mapping, got {kwargs!r}"
+            )
         transforms.append(transform_class(**kwargs))
 
     if not transforms:
@@ -96,7 +112,9 @@ def _available_transforms() -> dict[str, type[v2.Transform]]:
         _normalise_name(name): obj
         for name, obj in vars(v2).items()
         # the abstract base class itself is not a usable transform
-        if isinstance(obj, type) and issubclass(obj, v2.Transform) and obj is not v2.Transform
+        if isinstance(obj, type)
+        and issubclass(obj, v2.Transform)
+        and obj is not v2.Transform
     }
 
 
@@ -133,16 +151,26 @@ def resolve_weights(
     if model_path is not None and hf_repo is not None:
         raise ValueError("give either model_path or hf_repo, not both")
     elif model_path is None and hf_repo is None:
-        raise ValueError("no weights source: give model_path or hf_repo (+ hf_filename)")
+        raise ValueError(
+            "no weights source: give model_path or hf_repo (+ hf_filename)"
+        )
     elif model_path is not None:
         if hf_filename is not None or hf_revision is not None:
-            raise ValueError("hf_filename / hf_revision are only valid together with hf_repo")
+            raise ValueError(
+                "hf_filename / hf_revision are only valid together with hf_repo"
+            )
         return model_path
     else:
         if hf_filename is None:
-            raise ValueError("hf_repo needs hf_filename: the file to download from the repository")
+            raise ValueError(
+                "hf_repo needs hf_filename: the file to download from the repository"
+            )
         try:
-            return Path(hf_hub_download(repo_id=hf_repo, filename=hf_filename, revision=hf_revision))
+            return Path(
+                hf_hub_download(
+                    repo_id=hf_repo, filename=hf_filename, revision=hf_revision
+                )
+            )
         except (OSError, httpx2.HTTPError) as error:
             # huggingface_hub reports HTTP and cache failures as OSError subclasses (like a missing
             # local file) and lets httpx2's network errors through; a separate type lets callers
@@ -153,7 +181,10 @@ def resolve_weights(
 
 
 def _describe_weights(
-    model_path: str | Path | None, hf_repo: str | None, hf_filename: str | None, hf_revision: str | None
+    model_path: str | Path | None,
+    hf_repo: str | None,
+    hf_filename: str | None,
+    hf_revision: str | None,
 ) -> str:
     """Name where a model's weights come from: the `model_path` as given, or `hf:<repo>/<file>[@<revision>]`."""
     if model_path is not None:
@@ -190,9 +221,13 @@ def _validated_info(info: Any) -> ModelInfo:
     stays unchanged.
     """
     if isinstance(info, Mapping):
-        unknown = sorted(set(info) - set(ModelInfo.model_fields), key=str)  # YAML keys may be non-strings
+        unknown = sorted(
+            set(info) - set(ModelInfo.model_fields), key=str
+        )  # YAML keys may be non-strings
         if unknown:
-            raise ValueError(f"unknown info keys {unknown}; allowed: {list(ModelInfo.model_fields)}")
+            raise ValueError(
+                f"unknown info keys {unknown}; allowed: {list(ModelInfo.model_fields)}"
+            )
     return ModelInfo.model_validate(info)
 
 
@@ -201,12 +236,18 @@ def _validated_label_map(label_map: Any) -> dict[str, str]:
     if label_map is None:
         return {}
     if not isinstance(label_map, Mapping):
-        raise TypeError(f"label_map must be a mapping of model labels to output labels, got {label_map!r}")
+        raise TypeError(
+            f"label_map must be a mapping of model labels to output labels, got {label_map!r}"
+        )
     for source, target in label_map.items():
         if not isinstance(source, str) or not isinstance(target, str):
-            raise TypeError(f"label_map entries must map strings to strings, got {source!r}: {target!r}")
+            raise TypeError(
+                f"label_map entries must map strings to strings, got {source!r}: {target!r}"
+            )
         if source == "" or target == "":
-            raise ValueError(f"label_map entries must not be empty strings, got {source!r}: {target!r}")
+            raise ValueError(
+                f"label_map entries must not be empty strings, got {source!r}: {target!r}"
+            )
     return dict(label_map)
 
 
@@ -333,7 +374,9 @@ class DetectorBase(ModelBase[Detection]):
         # Checked after loading, because YOLO's label set comes from the weights.
         unknown = sorted(set(self.label_map) - set(self.labels))
         if unknown:
-            raise ValueError(f"label_map keys {unknown} are not labels of this model, which emits {list(self.labels)}")
+            raise ValueError(
+                f"label_map keys {unknown} are not labels of this model, which emits {list(self.labels)}"
+            )
 
     @property
     @abstractmethod
@@ -368,7 +411,9 @@ class DetectorBase(ModelBase[Detection]):
                 confidence=float(scores[index]),
                 bbox=BoundingBox(x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max),
             )
-            for index, (x_min, y_min, x_max, y_max) in zip(kept.tolist(), xyxy[kept].tolist())
+            for index, (x_min, y_min, x_max, y_max) in zip(
+                kept.tolist(), xyxy[kept].tolist()
+            )
         ]
         # indexing copies, so callers get an ordinary tensor even if the backend computed in inference mode
         return scores[kept], detections
@@ -403,28 +448,38 @@ class ClassifierBase(ModelBase[Classification]):
                 unknown rank between two known ranks).
         """
         if isinstance(classes, (str, Mapping)) or not isinstance(classes, Sequence):
-            raise TypeError(f"classes must be a list of taxonomy entries, got {classes!r}")
+            raise TypeError(
+                f"classes must be a list of taxonomy entries, got {classes!r}"
+            )
         if len(classes) == 0:
             raise ValueError("classes must have one taxonomy entry per model output")
         self.classes = [Taxon.model_validate(entry) for entry in classes]
         self._taxon_fields = [taxon.model_dump() for taxon in self.classes]
         self._rollup = TaxonomyRollup(self.classes)
 
-    def _make_classifications(self, probabilities: torch.Tensor) -> list[Classification]:
+    def _make_classifications(
+        self, probabilities: torch.Tensor
+    ) -> list[Classification]:
         """Turn one `[C]` probability vector into classifications >= conf_limit, descending: the
         classes that reach it or, only if none does, the rolled-up higher taxa."""
         kept = torch.nonzero(probabilities >= self.conf_limit).flatten()
         if len(kept) == 0:
             return [
                 Classification(**taxon.model_dump(), confidence=confidence)
-                for taxon, confidence in self._rollup.apply(probabilities, self.conf_limit)
+                for taxon, confidence in self._rollup.apply(
+                    probabilities, self.conf_limit
+                )
             ]
         else:
             # stable sort: equal probabilities keep class-index order, so results are deterministic
-            kept = kept[torch.argsort(probabilities[kept], descending=True, stable=True)]
+            kept = kept[
+                torch.argsort(probabilities[kept], descending=True, stable=True)
+            ]
             return [
                 Classification(**self._taxon_fields[index], confidence=confidence)
-                for index, confidence in zip(kept.tolist(), probabilities[kept].tolist())
+                for index, confidence in zip(
+                    kept.tolist(), probabilities[kept].tolist()
+                )
             ]
 
 
@@ -455,7 +510,9 @@ class _UltralyticsMixin:
         # ultralytics takes the task from the checkpoint, ignoring `task=`; a mismatch would only
         # fail later, on every predict call
         if model.task != self.task:
-            raise ValueError(f"{weights} is a YOLO '{model.task}' model; {type(self).__name__} needs '{self.task}'")
+            raise ValueError(
+                f"{weights} is a YOLO '{model.task}' model; {type(self).__name__} needs '{self.task}'"
+            )
         return model
 
     def _run_yolo(self, preprocessed: Any, **predict_kwargs) -> Any:
@@ -469,7 +526,12 @@ class _UltralyticsMixin:
                 f"YOLO models need PIL images; preprocessing produced {type(preprocessed).__name__} "
                 "(remove tensor-producing transforms such as pil_to_tensor)"
             )
-        return self.model.predict(source=preprocessed, device=self.DEVICE, verbose=False, **predict_kwargs)[0]
+        return self.model.predict(
+            source=preprocessed,
+            device=self.DEVICE,
+            verbose=False,
+            **predict_kwargs,
+        )[0]
 
 
 class YoloDetector(_UltralyticsMixin, DetectorBase):
@@ -492,7 +554,9 @@ class YoloDetector(_UltralyticsMixin, DetectorBase):
     def _infer(self, preprocessed: Any) -> tuple[torch.Tensor, list[Detection]]:
         """Detect and label boxes in one PIL image."""
         boxes = self._run_yolo(preprocessed, conf=self.conf_limit).boxes
-        labels = [self.model.names[int(class_index)] for class_index in boxes.cls.tolist()]
+        labels = [
+            self.model.names[int(class_index)] for class_index in boxes.cls.tolist()
+        ]
         return self._make_detections(boxes.xyxyn.cpu(), boxes.conf.cpu(), labels)
 
 
@@ -518,7 +582,9 @@ class YoloClassifier(_UltralyticsMixin, ClassifierBase):
         self._set_classes(classes)
         super().__init__(**kwargs)
         if len(self.classes) != len(self.model.names):
-            raise ValueError(f"{len(self.classes)} taxonomy entries for a model with {len(self.model.names)} classes")
+            raise ValueError(
+                f"{len(self.classes)} taxonomy entries for a model with {len(self.model.names)} classes"
+            )
 
     def _infer(self, preprocessed: Any) -> tuple[torch.Tensor, list[Classification]]:
         """Classify one PIL image."""
@@ -557,7 +623,12 @@ class _OnnxModelMixin:
         """Resolve a manifest and let the base construct the model from its local graph."""
         _validate_conf_limit(conf_limit)
         OnnxBundle, _ = _onnx_types()
-        bundle = OnnxBundle.load(self._role, bundle_path=bundle_path, hf_repo=hf_repo, hf_revision=hf_revision)
+        bundle = OnnxBundle.load(
+            self._role,
+            bundle_path=bundle_path,
+            hf_repo=hf_repo,
+            hf_revision=hf_revision,
+        )
         self._manifest = bundle.manifest
         self._set_manifest_classes(self._manifest.classes)
         super().__init__(
@@ -598,12 +669,16 @@ class OnnxClassifier(_OnnxModelMixin, ClassifierBase):
         """Configure the taxonomy entries in output order."""
         self._set_classes(classes)
 
-    def _infer(self, preprocessed: torch.Tensor) -> tuple[torch.Tensor, list[Classification]]:
+    def _infer(
+        self, preprocessed: torch.Tensor
+    ) -> tuple[torch.Tensor, list[Classification]]:
         """Check the graph's already-normalized output and map scores to taxa."""
         probabilities = self.model.run(preprocessed)[0]
         if _outside_unit_interval(probabilities).any():
             raise ValueError("ONNX classifier probabilities must lie in [0, 1]")
-        if not torch.isclose(probabilities.sum(), probabilities.new_tensor(1.0), atol=1e-4):
+        if not torch.isclose(
+            probabilities.sum(), probabilities.new_tensor(1.0), atol=1e-4
+        ):
             raise ValueError("ONNX classifier probabilities must sum to 1")
         return probabilities, self._make_classifications(probabilities)
 
@@ -633,7 +708,9 @@ class OnnxDetector(_OnnxModelMixin, DetectorBase):
         """The configured labels, indexed by the output's class column."""
         return self._labels
 
-    def _infer(self, preprocessed: torch.Tensor) -> tuple[torch.Tensor, list[Detection]]:
+    def _infer(
+        self, preprocessed: torch.Tensor
+    ) -> tuple[torch.Tensor, list[Detection]]:
         """Detect and label boxes in one preprocessed tensor."""
         rows = self.model.run(preprocessed)[0]
         if _outside_unit_interval(rows[:, 4]).any():
@@ -649,13 +726,21 @@ class OnnxDetector(_OnnxModelMixin, DetectorBase):
         """Raise ValueError for kept rows with invalid boxes or class indices."""
         xyxy, class_index = rows[:, :4], rows[:, 5]
         if _outside_unit_interval(xyxy).any():
-            raise ValueError("detector box corners must lie in [0, 1] (relative coordinates)")
+            raise ValueError(
+                "detector box corners must lie in [0, 1] (relative coordinates)"
+            )
         if (xyxy[:, 0] > xyxy[:, 2]).any() or (xyxy[:, 1] > xyxy[:, 3]).any():
             raise ValueError("detector boxes must have x1 <= x2 and y1 <= y2")
         # NaN fails the integer test, so it is rejected, too
-        invalid = (class_index != torch.round(class_index)) | (class_index < 0) | (class_index >= len(self._labels))
+        invalid = (
+            (class_index != torch.round(class_index))
+            | (class_index < 0)
+            | (class_index >= len(self._labels))
+        )
         if invalid.any():
-            raise ValueError(f"detector class indices must be integers in [0, {len(self._labels)})")
+            raise ValueError(
+                f"detector class indices must be integers in [0, {len(self._labels)})"
+            )
 
 
 # --------------------------------------------------------------------- SpeciesNet
@@ -675,9 +760,13 @@ def _check_speciesnet_args(hf_repo: str | None, preprocessing: Any) -> None:
             "model_path with a local model folder, a kaggle: id or an hf: id instead"
         )
     if preprocessing is not None and not isinstance(preprocessing, Mapping):
-        raise TypeError(f"preprocessing must be a mapping of transform names to kwargs, got {preprocessing!r}")
+        raise TypeError(
+            f"preprocessing must be a mapping of transform names to kwargs, got {preprocessing!r}"
+        )
     if preprocessing is not None and len(preprocessing) != 0:
-        raise ValueError("SpeciesNet preprocesses images itself; its preprocessing node must be empty")
+        raise ValueError(
+            "SpeciesNet preprocesses images itself; its preprocessing node must be empty"
+        )
 
 
 class _SpeciesnetSdkMixin:
@@ -699,7 +788,9 @@ class _SpeciesnetSdkMixin:
             return sdk_class(str(weights), **kwargs)
         except KeyError as error:
             # anticipated: a local model folder whose info.json lacks an entry
-            raise ValueError(f"SpeciesNet model {weights}: info.json lacks {error}") from error
+            raise ValueError(
+                f"SpeciesNet model {weights}: info.json lacks {error}"
+            ) from error
 
 
 class SpeciesnetDetector(_SpeciesnetSdkMixin, DetectorBase):
@@ -749,9 +840,13 @@ class SpeciesnetDetector(_SpeciesnetSdkMixin, DetectorBase):
         label_map: Mapping[str, str] | None = None,
     ):
         _check_speciesnet_args(hf_repo, preprocessing)
-        _validate_conf_limit(conf_limit)  # type check first, so the comparison below is safe
+        _validate_conf_limit(
+            conf_limit
+        )  # type check first, so the comparison below is safe
         if conf_limit < self.MIN_CONF_LIMIT:
-            raise ValueError(f"SpeciesNet drops boxes below {self.MIN_CONF_LIMIT}; conf_limit must be >= that")
+            raise ValueError(
+                f"SpeciesNet drops boxes below {self.MIN_CONF_LIMIT}; conf_limit must be >= that"
+            )
         super().__init__(
             info=info,
             preprocessing=preprocessing,
@@ -781,10 +876,15 @@ class SpeciesnetDetector(_SpeciesnetSdkMixin, DetectorBase):
         """Run the SDK on one image and convert its boxes to relative xyxy corners."""
         # `predict` only accepts RGB PIL images, so `preprocess` never returns None here and the
         # SDK's "failures" result (which has no "detections") cannot occur.
-        prediction = self.model.predict(self.SDK_FILEPATH_PLACEHOLDER, self.model.preprocess(preprocessed))
+        prediction = self.model.predict(
+            self.SDK_FILEPATH_PLACEHOLDER, self.model.preprocess(preprocessed)
+        )
         detections = prediction["detections"]
         xyxy = torch.tensor(
-            [[x, y, x + width, y + height] for x, y, width, height in (d["bbox"] for d in detections)],
+            [
+                [x, y, x + width, y + height]
+                for x, y, width, height in (d["bbox"] for d in detections)
+            ],
             dtype=torch.float32,
         ).reshape(-1, 4)
         scores = torch.tensor([d["conf"] for d in detections], dtype=torch.float32)
@@ -846,13 +946,17 @@ class SpeciesnetClassifier(_SpeciesnetSdkMixin, ClassifierBase):
             hf_revision=hf_revision,
         )
         # by index, not dict order: label line i belongs to model output i
-        label_lines = [self.model.labels[index] for index in range(len(self.model.labels))]
+        label_lines = [
+            self.model.labels[index] for index in range(len(self.model.labels))
+        ]
         self._set_classes([_taxon_from_label(line) for line in label_lines])
         # The SDK reports classes by label line, sorted by score, so lines must be unique (each
         # starts with its uuid; several taxa do occur twice with different uuids).
         self._label_index = {line: index for index, line in enumerate(label_lines)}
         if len(self._label_index) != len(label_lines):
-            raise ValueError(f"the label lines of SpeciesNet model {self.weights} are not unique")
+            raise ValueError(
+                f"the label lines of SpeciesNet model {self.weights} are not unique"
+            )
 
     def _load_model(self, weights: str | Path) -> SpeciesNetClassifier:
         """Load the SDK classifier on the CPU and check that it classifies crops.
@@ -860,7 +964,9 @@ class SpeciesnetClassifier(_SpeciesnetSdkMixin, ClassifierBase):
         Raises:
             ValueError: The model is not a crop classifier (e.g. the `full_image` v4.0.3b).
         """
-        classifier = self._construct_sdk(SpeciesNetClassifier, weights, device=self.DEVICE)
+        classifier = self._construct_sdk(
+            SpeciesNetClassifier, weights, device=self.DEVICE
+        )
         model_type = classifier.model_info.type_
         if model_type != self.CROP_MODEL_TYPE:
             raise ValueError(
@@ -869,11 +975,18 @@ class SpeciesnetClassifier(_SpeciesnetSdkMixin, ClassifierBase):
             )
         return classifier
 
-    def _infer(self, preprocessed: Image.Image) -> tuple[torch.Tensor, list[Classification]]:
+    def _infer(
+        self, preprocessed: Image.Image
+    ) -> tuple[torch.Tensor, list[Classification]]:
         """Classify the whole crop and return the probabilities in label order."""
         # The whole crop is the only box: the pipeline already cut the detection out.
-        crops = self.model.preprocess(preprocessed, bboxes=[BBox(xmin=0.0, ymin=0.0, width=1.0, height=1.0)])
-        prediction = self.model.predict(self.SDK_FILEPATH_PLACEHOLDER, crops, num_classes=None)
+        crops = self.model.preprocess(
+            preprocessed,
+            bboxes=[BBox(xmin=0.0, ymin=0.0, width=1.0, height=1.0)],
+        )
+        prediction = self.model.predict(
+            self.SDK_FILEPATH_PLACEHOLDER, crops, num_classes=None
+        )
         (classification,) = prediction["classifications_list"]
         probabilities = torch.zeros(len(self._label_index))
         for line, score in zip(classification["classes"], classification["scores"]):
@@ -890,10 +1003,19 @@ def _taxon_from_label(line: str) -> Taxon:
     """
     fields = line.split(";")
     if len(fields) != 7:
-        raise ValueError(f"SpeciesNet label lines have 7 ';'-separated fields, got {line!r}")
-    _, class_name, order, family, genus, species, common_name = (field or None for field in fields)
+        raise ValueError(
+            f"SpeciesNet label lines have 7 ';'-separated fields, got {line!r}"
+        )
+    _, class_name, order, family, genus, species, common_name = (
+        field or None for field in fields
+    )
     return Taxon(
-        class_name=class_name, order=order, family=family, genus=genus, species=species, common_name=common_name
+        class_name=class_name,
+        order=order,
+        family=family,
+        genus=genus,
+        species=species,
+        common_name=common_name,
     )
 
 
@@ -957,7 +1079,9 @@ def model_class_of(config: Mapping[str, Any]) -> type[ModelBase]:
         ValueError: `type` is missing or names no model class.
     """
     if not isinstance(config, Mapping):
-        raise TypeError(f"a model config must be a mapping, got {type(config).__name__}")
+        raise TypeError(
+            f"a model config must be a mapping, got {type(config).__name__}"
+        )
     model_type = config.get("type")
     match model_type:
         case "YoloDetector":
