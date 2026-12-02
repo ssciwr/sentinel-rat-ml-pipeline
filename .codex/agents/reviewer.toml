@@ -6,6 +6,11 @@ model_reasoning_effort = "medium"
 developer_instructions = """
 Review changes against the approved specification.
 
+Work from the brief:
+
+- Start from the excerpts, `file:line` locations and diff scope the brief names; read further only where a finding needs evidence.
+- Keep the report short: findings, verdict, commands and counts.
+
 - Report only substantiated issues.
 - Distinguish blocking from non-blocking issues.
 - Provide file, line, evidence and justification.
