@@ -1,21 +1,123 @@
 # Sentinel Rat ML Pipeline
 
-Work in progress...
+[![CI](https://github.com/ssciwr/sentinel-rat-ml-pipeline/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ssciwr/sentinel-rat-ml-pipeline/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/ssciwr/sentinel-rat-ml-pipeline/graph/badge.svg)](https://codecov.io/gh/ssciwr/sentinel-rat-ml-pipeline)
+[![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-blue.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
+[![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
+
+## Table of contents
+
+- [Overview](#overview)
+- [Status](#status)
+- [Quick start](#quick-start)
+- [API reference](#api-reference)
+  - [Conventions](#conventions)
+  - [POST /api/v1/analyze](#post-apiv1analyze)
+  - [GET /api/v1/session](#get-apiv1session)
+  - [POST /api/v1/session](#post-apiv1session)
+  - [GET /health](#get-health)
+  - [GET / (service info)](#get--service-info)
+- [Sessions](#sessions)
+  - [What a session is](#what-a-session-is)
+  - [Lifecycle and behaviour](#lifecycle-and-behaviour)
+  - [Querying and replacing the session](#querying-and-replacing-the-session)
+  - [Security](#security)
+- [Model deployments](#model-deployments)
+  - [Deployment configs](#deployment-configs)
+  - [ONNX deployment](#onnx-deployment)
+  - [SpeciesNet deployment](#speciesnet-deployment)
+  - [YOLO deployment](#yolo-deployment)
+  - [Baseline configs](#baseline-configs)
+- [Docker](#docker)
+  - [Image](#image)
+  - [Configuration](#configuration)
+  - [Example: run the baseline models in Docker](#example-run-the-baseline-models-in-docker)
+  - [Example: run a local ONNX bundle in Docker](#example-run-a-local-onnx-bundle-in-docker)
+  - [Example: Docker Compose](#example-docker-compose)
+- [For developers](#for-developers)
+  - [Setup and tests](#setup-and-tests)
+  - [Modules](#modules)
+  - [Class diagrams](#class-diagrams)
+  - [Flow of configuration and data](#flow-of-configuration-and-data)
+  - [Adding a model type](#adding-a-model-type)
 
 ## Overview
 
-FastAPI microservice for animal detection and species classification.
+FastAPI microservice that detects animals in camera-trap images and classifies each detected animal by species. A client sends absolute image paths; the service loads the images, runs a detector on each, crops every detection labelled `animal` and runs a classifier on the crop. Inference runs on CPU, one image or crop at a time.
 
-## API endpoints
+Models are chosen by deployment configs, not by code. Supported model types: `SpeciesnetDetector` and `SpeciesnetClassifier` (the validation baseline), `YoloDetector` and `YoloClassifier` (ultralytics weights), and `OnnxDetector` and `OnnxClassifier` (versioned bundles, shared with the [experiments repository](https://github.com/ssciwr/smartrodent_experiments)). The running detector and classifier form the **session**, which can be inspected and replaced at runtime through the API.
 
-- `POST /api/v1/analyze` — Analyze a batch of images
-- `GET /api/v1/session` — Model cards of the running models
-- `POST /api/v1/session` — Start a new session (load or reload the models)
-- `GET /health` — Health check
+Developers: see [For developers](#for-developers) for the module overview, class diagrams and the flow of configuration and data.
 
-### Request
+## Status
 
-A non-empty list of absolute image paths (a relative path is rejected with 422):
+- **Working:** the analysis endpoint, the session endpoints with model cards and rollback on failed rebuilds, all six model types, the ONNX bundle contract (local or pinned Hugging Face Hub commit), and the SpeciesNet v4.0.3 baseline configs.
+- **Limits:**
+  - Inference is CPU only and processes one image at a time; there is no batching.
+  - The service assumes a single client that sends requests one at a time and has no locking.
+  - The service has no authentication: anyone who can reach its port can call every endpoint, including `POST /api/v1/session`, which decides which models the server loads. Run it only on a trusted network (see [Security](#security)).
+- **Not implemented:**
+  - GPU inference: The deployment target has no GPU
+  - Model calibration: The service does not calibrate probabilities; any calibration is part of the exported graph and is described in the model card.
+  - Geofencing: This package does not implement any kind of geofencing. Speciesnet allows geofencing by default to filter species by location, but the service does not implement it because of its particular behavior of rolling up the result to a higher biological level if the top result is not allowed in a given region, and to keep things simpler. The classifier's `classes` list is the only source of species information.
+
+## Quick start
+
+Use Python 3.13 or later and [uv](https://docs.astral.sh/uv/) as a Python virtual environment manager. From the repository root, install the dependencies and start the service with the baseline model configs:
+
+```bash
+uv sync --locked
+DETECTOR_CONFIG=configs/speciesnet_detector.yaml \
+CLASSIFIER_CONFIG=configs/speciesnet_classifier.yaml \
+uv run python -m ml_pipeline.main
+```
+
+The service binds to `0.0.0.0` (so other machines can reach it, not only `localhost`) on the port in `ML_PIPELINE_PORT` (default `8000`). The first request that needs the models downloads them (see [Baseline configs](#baseline-configs)), so it can take a while. In another terminal, inspect the session and analyze images by using the API endpoints. The service reads the image files itself, so `image_paths` must be absolute paths of files on the machine where the service runs (inside the container when using Docker), not paths on the client's machine:
+
+```bash
+curl http://127.0.0.1:8000/api/v1/session
+
+curl -X POST http://127.0.0.1:8000/api/v1/analyze \
+  -H "Content-Type: application/json" \
+  -d '{"image_paths": ["/data/a.jpg", "/data/b.jpg"]}'
+```
+
+Interactive API docs (generated by FastAPI) are served at `/docs`. To run in a container instead, see [Docker](#docker).
+
+## API reference
+
+| Endpoint | Purpose |
+| --- | --- |
+| [`POST /api/v1/analyze`](#post-apiv1analyze) | Detect animals in the listed images and classify their species |
+| [`GET /api/v1/session`](#get-apiv1session) | Describe the running models (returns model cards) |
+| [`POST /api/v1/session`](#post-apiv1session) | Build a new session and replace the running one |
+| [`GET /health`](#get-health) | Liveness check |
+| [`GET /`](#get--service-info) | Service name and links |
+
+### Conventions
+
+- Requests and responses are JSON (`Content-Type: application/json`).
+- Image paths are paths **on the server's file system** (inside the container when running in Docker).
+- The session endpoints and `/analyze` need a running session; it is built on first use (see [Sessions](#sessions)).
+- Status codes:
+
+| Status | Meaning |
+| --- | --- |
+| 200 | Success. For `/analyze` this includes images that could not be loaded, which carry an `error` in their result. |
+| 422 | The request is invalid: malformed body, empty or relative `image_paths`, or (`POST /session`) an invalid model config. |
+| 502 | `POST /session` only: artifacts of a Hugging Face Hub bundle (`hf_repo`) could not be downloaded. |
+| 503 | There is no session and it cannot be built (setting unset, invalid config, download failure). The body's `detail` gives the reason. The next request tries again. |
+| 500 | A model failed on a loaded image. This is a server fault and is not reported per image. |
+
+### POST /api/v1/analyze
+
+**Purpose.** Run the full pipeline on the listed images: detect objects, then classify the species of every detected animal. This is a convenience for sending several paths in one request; each image is still processed on its own.
+
+**Usage.** Send absolute paths of image files the server can read. For every image the service loads the image once, runs the detector, crops each detection of class `animal` and runs the classifier on the crop. Images are processed one at a time, in request order.
+
+**Request.** A non-empty list of absolute image paths. A relative path, an empty list or a path containing a NUL byte is rejected with 422.
 
 ```json
 {
@@ -23,11 +125,7 @@ A non-empty list of absolute image paths (a relative path is rejected with 422):
 }
 ```
 
-### Response
-
-One result per requested image, in request order. Each result holds one entry in `detections` per detected object, each with zero or more species `classifications`. `detected_class` is the detector's label (SpeciesNet: `animal`, `human` or `vehicle`), optionally renamed by the detector config's `label_map`. Only detections of class `animal` are classified; others (e.g. `human`) have an empty list. Bounding boxes are relative to the image size (0-1). Taxonomy fields the classifier does not know are `null`; this includes `genus` for family- or order-level classes such as SpeciesNet's `rodent`.
-
-`error` is `null`, or a message if the image could not be loaded (missing file, not an image); such a result has empty `detections`, and the other images are analysed normally. Truncated images are analysed as far as they decode.
+**Response.** One result per requested image, in request order. Each result holds one entry in `detections` per detected object, each with zero or more `classifications` (species or, if no single class is confident enough, higher taxa).
 
 ```json
 {
@@ -63,11 +161,33 @@ One result per requested image, in request order. Each result holds one entry in
 }
 ```
 
-## Session and models
+| Field | Meaning |
+| --- | --- |
+| `detection_model`, `classification_model` | The `info` of the models that produced the result, from their configs. |
+| `detected_class` | The detector's label (SpeciesNet: `animal`, `human` or `vehicle`), optionally renamed by the detector config's `label_map`. |
+| `confidence` (detection) | Detector score, at least the detector's `conf_limit`. Detections are sorted by descending score. |
+| `bbox` | Corners relative to the image size (0-1). |
+| `classifications` | Candidates for the crop, most likely first: the classifier's classes (usually species) with probability at least its `conf_limit`. If no single class reaches it, the probabilities are summed per genus and the genera whose sum reaches it are returned instead; if no genus does, the same is tried per family, order, class, phylum and kingdom, stopping at the first level with a result. Such an entry has the summed probability as its `confidence`, and `null` for all lower ranks and `common_name`. Empty if nothing reaches the limit, and for detections that are not `animal` (e.g. `human`). |
+| Taxonomy fields | Fields the classifier does not know are `null`. This includes `genus` for family- or order-level classes such as SpeciesNet's `rodent`. |
+| `error` | `null`, or a message if the image could not be loaded (missing file, not an image). Such a result has empty `detections`; the other images are analysed normally. |
 
-The running detector and classifier form the **session**. It is built on the first request that needs it, from the YAML config files named by the environment variables `DETECTOR_CONFIG` and `CLASSIFIER_CONFIG` (an empty value counts as unset), and reused afterwards. The service reads the process environment only, so load an env file yourself, e.g. `docker run --env-file .env ...` or `set -a; . ./.env; set +a` (`.env.example` points at the baseline configs below). If the session cannot be built (setting unset, invalid config, download failure), `GET /api/v1/session` and `/analyze` answer **503** with the reason, and the next request tries again.
+Only detections of class `animal` are classified. This mechanism is geared towards the SpeciesNet detector, which assigns these labels automatically; with another detector, use `label_map` to name the class of interest `animal`. Truncated images are analysed as far as they decode.
 
-`GET /api/v1/session` returns when the session was built and one model card per model:
+**Errors.** 422 for an invalid request, 503 if no session can be built, 500 if a model fails.
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/v1/analyze \
+  -H "Content-Type: application/json" \
+  -d '{"image_paths": ["/data/CAM01/CAM01_image_20260728T170840Z.jpg"]}'
+```
+
+### GET /api/v1/session
+
+**Purpose.** Show which models are running, where they came from and how they are configured.
+
+**Usage.** Call it without a body. If there is no session yet it is built first, so the call can take a while on a fresh server and can answer 503 (see [Sessions](#sessions)).
+
+**Response.** When the session was built and one model card per model, detector first:
 
 ```json
 {
@@ -75,17 +195,40 @@ The running detector and classifier form the **session**. It is built on the fir
   "models": [
     {"role": "detector", "type": "SpeciesnetDetector", "info": {"name": "speciesnet-detector", "version": "v4.0.3b", "description": "..."},
      "source": "configs/speciesnet_detector.yaml", "conf_limit": 0.1, "weights": "kaggle:google/speciesnet/pyTorch/v4.0.3b/1",
+     "card": "# speciesnet-detector\n\nVersion: v4.0.3b\n\n...\n\nWeights: kaggle:google/speciesnet/pyTorch/v4.0.3b/1\n",
      "labels": ["animal", "human", "vehicle"]},
     {"role": "classifier", "type": "SpeciesnetClassifier", "info": {"name": "speciesnet-classifier", "version": "v4.0.3a", "description": "..."},
      "source": "configs/speciesnet_classifier.yaml", "conf_limit": 0.05, "weights": "kaggle:google/speciesnet/pyTorch/v4.0.3a/1",
+     "card": "# speciesnet-classifier\n\n...",
      "num_classes": 2498}
   ]
 }
 ```
 
-`source` identifies the deployment config file or is `request` for an uploaded config. `weights` shows the selected model path, the ONNX graph path within a local bundle, or `hf:<repo>/<file>[@<revision>]` for a Hub file. Detector cards list the labels the detector returns (after `label_map`). Classifier cards list the number of classes.
+| Field | Meaning |
+| --- | --- |
+| `created_at` | When the session was built (UTC). |
+| `role` | `detector` or `classifier`. |
+| `type` | The model class, e.g. `SpeciesnetDetector`. |
+| `info` | Name, version and description of the model. |
+| `source` | The deployment config file, or `request` for a config uploaded with `POST /session`. |
+| `conf_limit` | The model's minimum confidence. |
+| `weights` | The selected model path, the ONNX graph path within a local bundle, or `hf:<repo>/<file>[@<revision>]` for a Hub file. |
+| `card` | The model card text: the bundle's `README.md` for ONNX models; for YOLO and SpeciesNet a short text generated from `info` and `weights`. |
+| `labels` | Detector cards only: the labels the detector returns (after `label_map`). |
+| `num_classes` | Classifier cards only: the number of classes. |
 
-`POST /api/v1/session` builds a new session and replaces the running one. Its optional body holds deployment configs (the YAML keys below, as JSON objects) for `detector` and/or `classifier`. For each role without an uploaded config, the server re-reads the config file named by its environment variable. This example selects an ONNX classifier at a pinned Hugging Face Hub commit and uses the configured detector.
+```bash
+curl http://127.0.0.1:8000/api/v1/session
+```
+
+### POST /api/v1/session
+
+**Purpose.** Build a new session and replace the running one, to reload the models or switch to other models without restarting the server.
+
+**Usage.** The body is optional. It may hold deployment configs (the YAML keys of [Model deployments](#model-deployments), written as JSON objects) for `detector` and/or `classifier`. A role without an uploaded config is built from the config file named by its environment variable, which is re-read from disk. Without a body, both roles are re-read from their files, so this call also picks up edited config files.
+
+**Request.** Both keys are optional, and no other key is allowed. This example selects an ONNX classifier at a pinned Hugging Face Hub commit and keeps the configured detector:
 
 ```json
 {
@@ -98,17 +241,122 @@ The running detector and classifier form the **session**. It is built on the fir
 }
 ```
 
-The new session is fully built before it replaces the old one. Invalid configs give **422** and failed `hf_repo` artifact downloads give **502**. In both cases, the old session keeps running. Download failures inside the SpeciesNet SDK (Kaggle, GitHub, `hf:` model ids) count as config errors (**422**). The `detail` of a 422 is a message for config errors and FastAPI's list of validation errors for a malformed body (e.g. an unknown role). The response is the new session's model cards.
+Paths in an uploaded config (`bundle_path`, `model_path`) refer to the server's file system.
 
-**Security** — Model configs choose the artifacts the server loads. Some backends deserialize pickled checkpoints, which can run code when loaded. Use trusted model sources and restrict the session endpoint to trusted clients.
+**Response.** The new session's model cards, in the format of [`GET /api/v1/session`](#get-apiv1session).
 
-For every requested image, `services/analysis.py` loads the image once, runs the detector on it (`services/detection.py`), crops each `animal` detection and classifies the crop (`services/classification.py`). Images are processed one at a time, on CPU.
+**Errors.** The new session is fully built before it replaces the old one, so after any error the old session keeps running.
 
-### ONNX deployments
+| Status | Cause |
+| --- | --- |
+| 422 | A config is missing or invalid. `detail` is a message for config errors, and FastAPI's list of validation errors for a malformed body (e.g. an unknown role). Download failures inside the SpeciesNet SDK (Kaggle, GitHub, `hf:` model ids) also count as config errors. |
+| 502 | Artifacts of an `hf_repo` bundle could not be downloaded. |
 
-Use `OnnxDetector` or `OnnxClassifier` with either `bundle_path` or the Hub pair `hf_repo` and `hf_revision`. Hub deployments require a full 40-character commit hash and fetch all bundle files at that commit. Set `conf_limit` between 0 and 1. Detectors also accept an optional `label_map`.
+```bash
+# reload both models from their config files
+curl -X POST http://127.0.0.1:8000/api/v1/session
 
-For example, a local detector deployment file could contain the following.
+# switch the classifier
+curl -X POST http://127.0.0.1:8000/api/v1/session \
+  -H "Content-Type: application/json" \
+  -d '{"classifier": {"type": "YoloClassifier", "info": {"name": "c", "version": "1"}, "model_path": "/etc/ml/cls.pt", "conf_limit": 0.25, "preprocessing": {}, "classes": [{"genus": "Rattus", "species": "norvegicus"}]}}'
+```
+
+### GET /health
+
+**Purpose.** Liveness check for load balancers and container health checks.
+
+**Usage.** Returns immediately and does not build or touch the session, so it answers `ok` even when the models are not configured.
+
+**Response.**
+
+```json
+{"status": "ok"}
+```
+
+### GET / (service info)
+
+**Purpose.** Tell a human or a script what the service is.
+
+**Response.**
+
+```json
+{"service": "ml-pipeline", "docs": "/docs", "health": "/health"}
+```
+
+## Sessions
+
+### What a session is
+
+The running detector and classifier form the **session**. It is the only state the service keeps. Besides the two loaded models it records the configs they were built from (and whether each came from a file or from a request) and the time of creation. Everything that needs a model (`/analyze` and the session endpoints) uses the current session.
+
+A session is immutable: it is replaced as a whole, never changed in place.
+
+### Lifecycle and behaviour
+
+- **Configuration.** The model configs are YAML files named by the environment variables `DETECTOR_CONFIG` and `CLASSIFIER_CONFIG` (an empty value counts as unset). The service reads the process environment only; it does not load `.env` files. Load one yourself, e.g. `docker run --env-file .env ...` or `set -a; . ./.env; set +a`. [`.env.example`](.env.example) points at the baseline configs.
+- **Lazy build.** The server starts without models. The session is built on the first request that needs it and reused afterwards. That first request loads the models, and downloads them if necessary, before it answers.
+- **Build failure.** If the session cannot be built (setting unset, config file unreadable or invalid, model download failure), `GET /api/v1/session` and `POST /api/v1/analyze` answer **503** with the reason. Nothing is cached: the next request tries again, so fixing the config file or the network is enough.
+- **Replacement.** `POST /api/v1/session` builds a new session next to the running one. Only when both models are built does it replace the old session. A failed build (422 or 502) leaves the old session untouched.
+- **Restart.** A restarted server has no session until the first request builds one from the environment. Sessions created with uploaded configs are not persisted.
+- **Concurrency.** There is no locking: the service is built for one client that sends requests one at a time.
+
+### Querying and replacing the session
+
+| Goal | Call |
+| --- | --- |
+| See the running models and when they were built | [`GET /api/v1/session`](#get-apiv1session) |
+| Reload both models from their config files | [`POST /api/v1/session`](#post-apiv1session) without a body |
+| Switch one or both models without a config file | [`POST /api/v1/session`](#post-apiv1session) with a `detector` and/or `classifier` config |
+| Check that the server is up | [`GET /health`](#get-health) |
+
+### Security
+
+Model configs choose the artifacts the server loads. Some backends deserialize pickled checkpoints, which can run code when loaded. Use trusted model sources and restrict the session endpoint to trusted clients. The service has no authentication of its own; run it on a trusted network or behind a reverse proxy that restricts `POST /api/v1/session`.
+
+## Model deployments
+
+A deployment config says which model class to run and where its weights come from. For each role (detector, classifier) one config file is named by `DETECTOR_CONFIG` or `CLASSIFIER_CONFIG`, or one JSON object is uploaded with `POST /api/v1/session`. The two formats have the same keys.
+
+### Deployment configs
+
+The key `type` selects the model class. All other keys are arguments of that class: unknown or missing keys are errors.
+
+| `type` | Role | Backend | Weights from |
+| --- | --- | --- | --- |
+| `OnnxDetector` | detector | CPU ONNX Runtime, versioned bundle | local bundle directory or pinned Hugging Face Hub commit |
+| `OnnxClassifier` | classifier | CPU ONNX Runtime, versioned bundle | local bundle directory or pinned Hugging Face Hub commit |
+| `SpeciesnetDetector` | detector | SpeciesNet SDK (MegaDetector) | local folder, `kaggle:` or `hf:` id |
+| `SpeciesnetClassifier` | classifier | SpeciesNet SDK (crop classifier) | local folder, `kaggle:` or `hf:` id |
+| `YoloDetector` | detector | ultralytics | local weights file, ultralytics asset name or Hub file |
+| `YoloClassifier` | classifier | ultralytics | local weights file, ultralytics asset name or Hub file |
+
+Keys shared by all types, with their meaning:
+
+| Key | Applies to | Meaning |
+| --- | --- | --- |
+| `info` | SpeciesNet, YOLO (ONNX takes it from the bundle) | `name` (required), `version` and `description`; reported as `detection_model` / `classification_model` in analysis results. |
+| `conf_limit` | all | Minimum confidence in [0, 1] of returned boxes or classifications. `SpeciesnetDetector` requires [0.01, 1]. |
+| `label_map` | detectors, optional | Renames model labels, e.g. `{rodent: animal}`. Its keys must be labels the model emits. Applied before the service picks `animal` detections for classification. |
+| `preprocessing` | SpeciesNet, YOLO (ONNX takes it from the bundle) | Required, may be empty. A mapping of torchvision v2 transform names to keyword arguments, in application order, e.g. `{resize: {size: [448, 448]}}`. Names ignore case and underscores. Must be empty for SpeciesNet, which preprocesses images itself. |
+| `classes` | classifiers (not SpeciesNet) | One taxonomy entry per model output, in output order. YOLO only; ONNX takes it from the bundle and SpeciesNet from the model's label file. |
+
+### ONNX deployment
+
+Use `OnnxDetector` or `OnnxClassifier` for models exported to ONNX. The model is shipped as a **bundle**: a directory (or Hub repository) with a manifest that declares everything the service needs to know about the graph. Identity, class list and preprocessing come from the manifest, so the deployment config only says where the bundle is.
+
+**Deployment config keys**
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `type` | yes | `OnnxDetector` or `OnnxClassifier`. |
+| `bundle_path` | one of `bundle_path` / `hf_repo` | Local bundle directory. |
+| `hf_repo` | one of `bundle_path` / `hf_repo` | Hugging Face Hub repository with the bundle files. |
+| `hf_revision` | with `hf_repo` | Full 40-character commit hash. Branches and tags are rejected, so a deployment is reproducible. All bundle files are fetched at that commit. |
+| `conf_limit` | yes | Minimum confidence, in [0, 1]. |
+| `label_map` | detectors, optional | See [Deployment configs](#deployment-configs). |
+
+A local detector deployment file:
 
 ```yaml
 type: OnnxDetector
@@ -117,13 +365,40 @@ conf_limit: 0.25
 label_map: {rodent: animal}
 ```
 
-Each bundle has three files.
+A Hub classifier deployment file:
 
-- `config.yaml` — The versioned manifest containing the model identity, ONNX graph path, opsets, tensors, class order, preprocessing, and calibration.
-- The `.onnx` file named by `model_file` — A path relative to the bundle root. Use a self-contained graph with standard ONNX operators and tensor data embedded in the graph.
-- `README.md` — The bundle's model card. Record the model version, provenance, evaluation results, intended use, and out-of-scope use here.
+```yaml
+type: OnnxClassifier
+hf_repo: org/rodent-classifier
+hf_revision: 0123456789abcdef0123456789abcdef01234567
+conf_limit: 0.25
+```
 
-This classifier manifest is for an export with two classes and 448 × 448 input.
+**Bundle layout.** Each bundle has three files:
+
+- `config.yaml` — The versioned manifest containing the model identity, ONNX graph path, opsets, tensors, class order, and preprocessing.
+- The `.onnx` file named by `model_file` — A path relative to the bundle root. Use a self-contained graph with standard ONNX operators and tensor data embedded in the graph. External tensor data files, custom operators and model-local functions are rejected.
+- `README.md` — The bundle's model card. Record the model version, provenance, evaluation results, intended use, and out-of-scope use here, including any calibration the graph contains. The service does not parse it; it returns the text as `card` in the session endpoints.
+
+**Manifest schema (version 1).** The manifest is validated strictly: unknown keys are errors.
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `schema_version` | integer, must be `1` | Version of this contract. |
+| `role` | `classifier` or `detector` | Must match the deployment's `type`. |
+| `info` | mapping | `name` and `version` (both non-empty strings; quote numeric versions such as `"0.2"`) and an optional `description`. Reported in analysis results and the model card. |
+| `model_file` | string | Path of the graph relative to the bundle root: a POSIX path to a `.onnx` file, not absolute, without `..`. |
+| `opsets` | mapping `{ai.onnx: <int>}` | Must equal the opset imports of the graph exactly. |
+| `input` | mapping `name`, `dtype`, `shape` | The graph's single input. `dtype` is `float32`; `shape` is `[1 or null, 3, H, W]`. Use `null` for a dynamic dimension. |
+| `output` | mapping `name`, `dtype`, `shape`, `score_semantics` | The graph's single output. `dtype` is `float32`, `score_semantics` is `probabilities`. The shape depends on the role (below). |
+| `classes` | non-empty list | Classifier: taxonomy entries in output order. Detector: label strings, indexed by the class column of the output. |
+| `preprocessing` | non-empty list | Ordered torchvision v2 transforms. Each entry has a `name` and optional positional `args` and named `kwargs`. |
+
+Session building checks the graph against the manifest: the opsets, the single input and output tensor (name, dtype and shape) and that the preprocessing can be built. The service also checks the dtype and shape of the tensors during inference for each image.
+
+*Classifier.* `classes` is a list of taxonomy entries with the optional string keys `kingdom`, `phylum`, `class_name`, `order`, `family`, `genus`, `species` and `common_name` (no other keys). The output shape is `[1 or null, C]` with `C` equal to the number of entries. The graph returns a float32 vector of class probabilities, one per entry, in that order. The probabilities sum to 1 and are used directly: the service does not apply a softmax.
+
+*Taxonomy gaps.* In every classifier taxonomy (this list, `YoloClassifier`'s `classes` and SpeciesNet's label file), the known ranks of an entry, from `kingdom` down to `species`, must be contiguous. An unknown rank between two known ones (e.g. `class_name` and `genus` without `order` and `family`) is a config error and the classifier is not built. Ranks above the highest or below the deepest known rank may be left out, and an entry may have no rank at all; `common_name` is not a rank.
 
 ```yaml
 schema_version: 1
@@ -151,60 +426,626 @@ preprocessing:
   - name: Resize
     args: [[448, 448]]
     kwargs: {interpolation: bilinear, antialias: true}
-calibration: {method: none}
 ```
 
-Use the tensor names, dimensions, and opset from the actual export. Use `null` for a dynamic dimension in the manifest. Preprocessing is an ordered list of public torchvision v2 transform names with optional positional `args` and named `kwargs`. The example converts an RGB image to a scaled float32 tensor and resizes it. Match the deterministic preprocessing used during training, including the operation order and interpolation. The service adds the batch dimension and runs the graph through CPU ONNX Runtime. Version 1 supports `calibration: {method: none}`.
+*Detector.* `classes` is a list of distinct, non-empty label strings. The output shape is `[1 or null, K, 6]`. The graph returns decoded rows `(x1, y1, x2, y2, score, class_index)` in float32:
 
-Session loading validates the graph signature and constructs the transform pipeline. The service checks the resulting tensor's dtype and shape for each image during inference. Session rollback applies to errors raised while loading the session.
-
-- A classifier returns a float32 `[1, C]` vector of class probabilities, one per taxonomy entry in `classes`, in that order. The probabilities sum to 1 and are used directly.
-- A detector uses `role: detector` and a list of label strings as `classes`. Its float32 output is decoded `[1, K, 6]` rows of `(x1, y1, x2, y2, score, class_index)`. Corners are normalized to the original image, so the preprocessing and graph must preserve or account for its geometry. Scores lie between 0 and 1. Rows with score 0 are padding. The service filters detections by confidence, ranks them, and applies the deployment's optional label map.
-
-### YOLO and SpeciesNet deployments
-
-These backends use their existing config format, as shown in this YOLO classifier example.
+- Corners are normalized to the original image, so the preprocessing and the graph must preserve or account for its geometry.
+- Scores lie between 0 and 1. Rows with score 0 are padding.
+- `class_index` is an integer index into `classes`.
+- The service filters rows by `conf_limit`, ranks them by score, and applies the deployment's optional `label_map`.
 
 ```yaml
-type: YoloClassifier               # YoloDetector | SpeciesnetDetector | YoloClassifier | SpeciesnetClassifier
-info:                              # reported as detection_model / classification_model
+schema_version: 1
+role: detector
+info:
+  name: animal-detector
+  version: "1.0"
+model_file: detector.onnx
+opsets: {ai.onnx: 18}
+input: {name: images, dtype: float32, shape: [1, 3, 640, 640]}
+output:
+  name: detections
+  dtype: float32
+  shape: [1, null, 6]
+  score_semantics: probabilities
+classes: [animal, human, vehicle]
+preprocessing:
+  - name: PILToTensor
+  - name: ToDtype
+    args: [float32]
+    kwargs: {scale: true}
+  - name: Resize
+    args: [[640, 640]]
+    kwargs: {antialias: true}
+```
+
+**Preprocessing.** The list holds public torchvision v2 transform names with arguments that YAML can express. Torch dtypes (`dtype: float32`) and interpolation modes (`interpolation: bilinear`) are written as strings. The example converts an RGB image to a scaled float32 tensor and resizes it. Match the deterministic preprocessing used during training, including the operation order and interpolation. The service runs the graph on one image at a time; the tensor gets a leading dimension of size 1 because ONNX models expect one.
+
+**Calibration.** If a model is calibrated (e.g. temperature scaling), the calibration must be part of the exported graph: classifier probabilities are used exactly as the graph outputs them. The manifest has no calibration key; describe the method in the bundle's model card (`README.md`).
+
+**Using a bundle.**
+
+1. Export the model to ONNX with the opset and tensor names you declare. Embed all weights in the single `.onnx` file.
+2. Write `config.yaml` and the model card `README.md` next to it.
+3. Put the directory on the server and point `bundle_path` at it, or push it to a Hugging Face Hub repository and use `hf_repo` with the full commit hash as `hf_revision`.
+4. Start the service, or call [`POST /api/v1/session`](#post-apiv1session). A bad manifest or a graph that does not match it is reported as a config error (503 on the first request, 422 on `POST /session`).
+
+### SpeciesNet deployment
+
+`SpeciesnetDetector` and `SpeciesnetClassifier` wrap the SpeciesNet SDK components and keep the SDK's own preprocessing.
+
+```yaml
+type: SpeciesnetClassifier
+info:
+  name: speciesnet-classifier
+  version: v4.0.3a
+  description: SpeciesNet v4.0.3a crop classifier
+model_path: kaggle:google/speciesnet/pyTorch/v4.0.3a/1   # optional, this is the default
+conf_limit: 0.05                                         # [0, 1]; SpeciesnetDetector requires [0.01, 1]
+preprocessing: {}                                        # required, must be empty
+```
+
+| Key | Meaning |
+| --- | --- |
+| `type`, `info`, `conf_limit`, `preprocessing` | As in [Deployment configs](#deployment-configs). `preprocessing` must be present and empty. |
+| `model_path` | Local SpeciesNet model folder (with `info.json`), a `kaggle:` id or an `hf:` id; the SDK downloads and caches remote models. Defaults to `kaggle:google/speciesnet/pyTorch/v4.0.3b/1` for the detector and `kaggle:google/speciesnet/pyTorch/v4.0.3a/1` for the classifier. |
+| `label_map` | Detector only, optional. |
+| `hf_repo`, `hf_filename` | Not supported: they fetch a single file, but a SpeciesNet model is a folder. Use an `hf:` id as `model_path`. |
+
+- **Detector.** Uses SpeciesNet's detector (MegaDetector v5a). It returns the labels `animal`, `human` and `vehicle`, all boxes above `conf_limit`.
+- **Classifier.** Runs SpeciesNet's crop classifier on each crop; only crop classifiers (`always_crop` models) are accepted. It has no `classes` key: the taxonomy comes from the model's label file. Its probabilities are the raw classifier output, without SpeciesNet's geofencing and SpeciesNet-style taxonomic rollup; only the service's simple rollup applies to the `classifications` (see [`POST /api/v1/analyze`](#post-apiv1analyze)). A few classes share a taxonomy (they differ only in SpeciesNet's internal id), so one crop can get two classifications with the same taxonomy.
+- **Downloads.** Both models also fetch the MegaDetector v5a weights from GitHub on first use, as listed in their `info.json`.
+
+### YOLO deployment
+
+`YoloDetector` and `YoloClassifier` run ultralytics weights.
+
+```yaml
+type: YoloClassifier
+info:
   name: rodent-classifier
   version: "0.1"
   description: Rodent species classifier
-model_path: /etc/ml/rodent-cls.pt  # relative paths resolve against the server's working directory;
-                                   # or hf_repo + hf_filename (+ hf_revision) for the Hugging Face Hub
-conf_limit: 0.25                   # [0, 1]; SpeciesNet: [0.01, 1]
-preprocessing: {}                  # required; torchvision v2 transforms, e.g. {resize: {size: [448, 448]}}; SpeciesNet: empty
-classes:                           # classifiers: one taxonomy entry per model output, in order
+model_path: /etc/ml/rodent-cls.pt   # local weights; or hf_repo + hf_filename (+ hf_revision)
+conf_limit: 0.25                    # [0, 1]
+preprocessing: {}                   # required; e.g. {resize: {size: [448, 448]}}
+classes:                            # classifiers: one taxonomy entry per model output, in order
   - {genus: Rattus, species: norvegicus, common_name: brown rat}
-# label_map: {cat: animal}         # detectors, optional: rename model labels
+# label_map: {cat: animal}          # detectors, optional
 ```
 
-- `SpeciesnetDetector` uses SpeciesNet's detector (MegaDetector v5a); `model_path` defaults to `kaggle:google/speciesnet/pyTorch/v4.0.3b/1`, which the SDK downloads from Kaggle on first use.
-- `SpeciesnetClassifier` uses SpeciesNet's crop classifier on each crop; `model_path` defaults to `kaggle:google/speciesnet/pyTorch/v4.0.3a/1` (only crop classifiers are accepted). It has no `classes` key: the taxonomy comes from the model's label file. Its output is the raw classifier, without SpeciesNet's geofencing and taxonomic rollup; a few classes share a taxonomy (they differ only in SpeciesNet's internal id), so one crop can get two classifications with the same taxonomy.
-- SpeciesNet `model_path`s may be a local model folder, a `kaggle:` id or an `hf:` id (all handled by the SDK; `hf_repo`/`hf_filename` are not supported because a SpeciesNet model is a folder). Both SpeciesNet models also fetch the MegaDetector v5a weights from GitHub on first use, as listed in their `info.json`.
-- YOLO models are ultralytics weights; `model_path` may be an ultralytics asset name such as `yolo26n.pt`, which ultralytics downloads.
+| Key | Meaning |
+| --- | --- |
+| `type`, `info`, `conf_limit`, `preprocessing`, `label_map` | As in [Deployment configs](#deployment-configs). |
+| `model_path` | Weights file. A relative path resolves against the server's working directory. May also be an ultralytics asset name such as `yolo26n.pt`, which ultralytics downloads. |
+| `hf_repo`, `hf_filename`, `hf_revision` | Instead of `model_path`: a file on the Hugging Face Hub (`hf_revision` optional). Give exactly one weights source. |
+| `classes` | `YoloClassifier` only: one taxonomy entry per model output, in order, with the keys and the gap rule listed for the [ONNX classifier](#onnx-deployment). The count must equal the model's number of classes. |
+
+The weights must match the role: detector weights for `YoloDetector`, classifier weights for `YoloClassifier`. A detector's labels are the class names stored in the weights. The preprocessing must keep a PIL image, because ultralytics letterboxes and normalises images itself.
 
 ### Baseline configs
 
 `configs/speciesnet_detector.yaml` (SpeciesNet v4.0.3b detector) and `configs/speciesnet_classifier.yaml` (SpeciesNet v4.0.3a crop classifier) form a validation baseline. The SDK downloads both models from Kaggle (and the MegaDetector weights from GitHub) on first use.
 
-## Test
+## Docker
+
+### Image
+
+The [Dockerfile](Dockerfile) builds on `python:3.13-slim`. It installs the pinned runtime dependencies from `requirements.txt` (exported from `uv.lock`, so the image matches the tested versions), then copies `src/` and `configs/` into `/app`. The image contains no model weights and no images: models are downloaded on first use or mounted. It exposes port 8000 and starts `python -m ml_pipeline.main`.
 
 ```bash
-pytest
+docker build -t sentinel-rat-ml-pipeline .
 ```
 
-The YOLO tests download two small pretrained models into the pytest cache on first use. The real SpeciesNet tests are opt-in: `RUN_SPECIESNET_INTEGRATION=1 pytest`.
+### Configuration
 
-## Example run
+The container is configured through environment variables and volumes.
+
+| Setting | How | Meaning |
+| --- | --- | --- |
+| `DETECTOR_CONFIG`, `CLASSIFIER_CONFIG` | `--env-file .env` or `-e` | Paths **inside the container** of the model config files. Relative paths resolve against the working directory `/app`, so `configs/speciesnet_detector.yaml` selects the baseline config built into the image. |
+| `ML_PIPELINE_PORT` | `-e` | Port the server listens on (default `8000`). If you change it, map that port with `-p`. |
+| Images | `-v <host dir>:<container dir>:ro` | Clients send paths as seen **inside the container**. Mount the image folder read-only at the path your clients use. |
+| Model configs and bundles | `-v <host dir>:/etc/ml:ro` | For ONNX or YOLO models from local files. Use container paths in the config files. |
+| Download cache | `-v <volume>:/root/.cache` | SpeciesNet models and the MegaDetector weights (cached by `kagglehub`) and Hugging Face downloads are stored under `/root/.cache`. Without a volume they are downloaded again for every new container. |
+
+The service does not read `.env` files itself; `--env-file` passes the variables to the container. YOLO asset names such as `yolo26n.pt` are downloaded into the working directory `/app`, which is lost with the container, so mount a weights file for production use.
+
+### Example: run the baseline models in Docker
+
+This runs the SpeciesNet baseline against a folder of camera-trap images. [`.env.example`](.env.example) holds the two settings:
 
 ```bash
-DETECTOR_CONFIG=configs/speciesnet_detector.yaml CLASSIFIER_CONFIG=configs/speciesnet_classifier.yaml python -m ml_pipeline.main
+cp .env.example .env     # DETECTOR_CONFIG=configs/speciesnet_detector.yaml
+                         # CLASSIFIER_CONFIG=configs/speciesnet_classifier.yaml
 
+docker build -t sentinel-rat-ml-pipeline .
+
+docker run -d --name sentinel-rat \
+  -p 8000:8000 \
+  --env-file .env \
+  -v /data/camera-traps:/data:ro \
+  -v sentinel-rat-cache:/root/.cache \
+  sentinel-rat-ml-pipeline
+
+# the server is up as soon as /health answers; the models are not loaded yet
+curl http://127.0.0.1:8000/health
+
+# the first session request builds the session and downloads the models (this takes a while)
 curl http://127.0.0.1:8000/api/v1/session
 
+# analyze images, using their paths inside the container
 curl -X POST http://127.0.0.1:8000/api/v1/analyze \
   -H "Content-Type: application/json" \
-  -d '{"image_paths": ["/data/a.jpg", "/data/b.jpg"]}'
+  -d '{"image_paths": ["/data/CAM01/CAM01_image_20260728T170840Z.jpg"]}'
+
+docker logs sentinel-rat     # tracebacks of failed session builds are logged here
+docker stop sentinel-rat && docker rm sentinel-rat
 ```
+
+If the first request answers 503, the response `detail` and `docker logs` name the cause (unset variable, missing config file, failed download).
+
+### Example: run a local ONNX bundle in Docker
+
+Keep the deployment configs and bundles in one host folder, here `./models`:
+
+```
+models/
+  detector.yaml            # type: OnnxDetector, bundle_path: /etc/ml/animal-detector, conf_limit: 0.25
+  classifier.yaml          # type: OnnxClassifier, bundle_path: /etc/ml/rodent-classifier, conf_limit: 0.25
+  animal-detector/         # bundle: config.yaml, model.onnx, README.md
+  rodent-classifier/       # bundle: config.yaml, model.onnx, README.md
+```
+
+The paths in the YAML files are container paths. Mount the folder at `/etc/ml` and point the settings at the files:
+
+```bash
+docker run -d --name sentinel-rat \
+  -p 8000:8000 \
+  -e DETECTOR_CONFIG=/etc/ml/detector.yaml \
+  -e CLASSIFIER_CONFIG=/etc/ml/classifier.yaml \
+  -v "$PWD/models":/etc/ml:ro \
+  -v /data/camera-traps:/data:ro \
+  sentinel-rat-ml-pipeline
+
+curl http://127.0.0.1:8000/api/v1/session    # the cards show source and weights of the bundles
+```
+
+After editing a bundle or a config file, reload the models without restarting the container: `curl -X POST http://127.0.0.1:8000/api/v1/session`.
+
+### Example: Docker Compose
+
+```yaml
+services:
+  ml-pipeline:
+    image: sentinel-rat-ml-pipeline
+    build: .
+    ports:
+      - "8000:8000"
+    env_file: .env
+    volumes:
+      - /data/camera-traps:/data:ro
+      - ./models:/etc/ml:ro
+      - sentinel-rat-cache:/root/.cache
+    restart: unless-stopped
+    healthcheck:
+      # the slim image has no curl
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  sentinel-rat-cache:
+```
+
+Start it with `docker compose up -d`. The health check only shows that the server is up; it does not build the session. Because the service has no authentication, publish the port only to trusted networks, e.g. `"127.0.0.1:8000:8000"`.
+
+## For developers
+
+### Setup and tests
+
+Use Python 3.13 or later and `uv`. From the repository root, install the locked development dependencies:
+
+```bash
+uv sync --locked --extra dev
+```
+
+Run the suite with line or branch coverage:
+
+```bash
+uv run pytest --cov=ml_pipeline --cov-report=term-missing
+uv run pytest --cov=ml_pipeline --cov-report=term-missing --cov-branch
+```
+
+The YOLO tests download two small pretrained models into the pytest cache on first use. To include real SpeciesNet inference tests, run `RUN_SPECIESNET_INTEGRATION=1 uv run pytest`. The ONNX and service tests use tiny models generated locally (`tests/tiny_models.py`), so they need no downloads.
+
+See [AGENTS.md](AGENTS.md) for the coding guidelines and the test-driven implementation and review workflow. [plan_model_handling.md](plan_model_handling.md) and [plan_session.md](plan_session.md) record the design decisions behind the model handling and the session.
+
+### Modules
+
+The code lives in `src/ml_pipeline/`. Dependencies point downwards: the API calls services, services call models, and everything shares the schemas.
+
+| Module | Purpose |
+| --- | --- |
+| `main.py` | Creates the FastAPI app, mounts the router under `/api/v1`, defines `/health` and `/`, starts Uvicorn. Holds the running session in `app.state.session`. |
+| `config.py` | `Settings` (pydantic-settings): `ML_PIPELINE_PORT`, `DETECTOR_CONFIG`, `CLASSIFIER_CONFIG`, read from the process environment. |
+| `api/routes.py` | The HTTP endpoints. Resolves the current session (`get_session`, built lazily on first use) and translates build errors into 503, 422 and 502 responses. |
+| `services/analysis.py` | Orchestrates one request: per image load, detect, crop every `animal` detection, classify the crop. Turns image loading errors into `ImageResult.error`. |
+| `services/detection.py`, `services/classification.py` | Thin wrappers that run the session's detector on an image and its classifier on a crop. |
+| `services/images.py` | Loads an image as RGB with EXIF orientation applied, and cuts the crop of a relative bounding box. |
+| `services/session.py` | `Session` (the running detector and classifier, their configs and creation time), `ModelConfig` (a config mapping and its source) and `build_session` (uploaded config or env config file for each role). |
+| `models/model.py` | The model contract and all model types: `ModelBase`, `DetectorBase`, `ClassifierBase`, the YOLO, SpeciesNet and ONNX adapters, plus config handling (`read_config`, `build_model`, `model_class_of`, `load_model`), preprocessing (`build_transform`) and weight resolution (`resolve_weights`). |
+| `models/onnx_bundle.py` | Reads and validates a versioned ONNX bundle (`config.yaml` manifest, graph, model card) from a local directory or a pinned Hugging Face Hub commit. |
+| `models/onnx_runtime.py` | `OnnxRunner`: checks the graph against its manifest, builds the preprocessing pipeline and runs one CPU ONNX Runtime session. Imported only when an ONNX model is selected, because ONNX Runtime initializes native code on import. |
+| `models/rollup.py` | `TaxonomyRollup`: sums class probabilities per higher taxon when no single class reaches the classifier's `conf_limit`, and rejects taxonomies with gaps. |
+| `models/artifacts.py` | `WeightsDownloadError`, shared by the model loaders. |
+| `schemas/analysis.py` | Request and response schemas of `/analyze` (`AnalyzeRequest`, `AnalyzeResponse`, `ImageResult`, `Detection`, `Classification`, `Taxon`, `BoundingBox`, `ModelInfo`). |
+| `schemas/session.py` | Schemas of the session endpoints (`SessionInfo`, `DetectorCard`, `ClassifierCard`, `SessionRequest`). |
+
+Outside the package, `configs/` holds the baseline model configs, `tests/` the unit, property-based and integration tests, and the [Dockerfile](Dockerfile) builds the container.
+
+#### Module dependencies
+
+```mermaid
+flowchart TD
+    subgraph app["Application"]
+        main["main.py"]
+        config["config.py"]
+    end
+    subgraph api["api/"]
+        routes["routes.py"]
+    end
+    subgraph services["services/"]
+        analysis["analysis.py"]
+        detection["detection.py"]
+        classification["classification.py"]
+        images["images.py"]
+        session["session.py"]
+    end
+    subgraph models["models/"]
+        model["model.py"]
+        onnx_bundle["onnx_bundle.py"]
+        onnx_runtime["onnx_runtime.py"]
+        rollup["rollup.py"]
+        artifacts["artifacts.py"]
+    end
+    subgraph schemas["schemas/"]
+        schemas_analysis["analysis.py"]
+        schemas_session["session.py"]
+    end
+
+    main --> routes
+    main --> config
+    routes --> analysis
+    routes --> session
+    routes --> schemas_analysis
+    routes --> schemas_session
+    analysis --> detection
+    analysis --> classification
+    analysis --> images
+    analysis --> session
+    analysis --> schemas_analysis
+    detection --> model
+    classification --> model
+    images --> schemas_analysis
+    session --> config
+    session --> model
+    session --> schemas_session
+    schemas_session --> schemas_analysis
+    model --> artifacts
+    model --> rollup
+    rollup --> schemas_analysis
+    model --> schemas_analysis
+    model -. "loaded lazily for ONNX models" .-> onnx_bundle
+    model -. "loaded lazily for ONNX models" .-> onnx_runtime
+    onnx_runtime --> onnx_bundle
+    onnx_bundle --> artifacts
+    onnx_bundle --> schemas_analysis
+```
+
+### Class diagrams
+
+#### Model hierarchy
+
+`ModelBase` owns construction and the `predict` flow (check the image, preprocess, `_infer`). The detector and classifier bases add the shared postprocessing (confidence filter, stable sort, label map or taxonomy with its rollup). Each backend is a mixin for loading plus one of the two bases. A model type is chosen by the `type` key of its config (`model_class_of`).
+
+```mermaid
+classDiagram
+    direction TB
+
+    class ModelBase~T~ {
+        <<abstract>>
+        +ModelInfo info
+        +float conf_limit
+        +str weights
+        +str card
+        +Transform transform
+        +predict(image) tuple
+        #_preprocess(image)
+        #_load_model(weights)*
+        #_infer(preprocessed)*
+    }
+    class DetectorBase {
+        <<abstract>>
+        +dict label_map
+        +labels* tuple
+        +output_labels list
+        #_make_detections(xyxy, scores, labels)
+    }
+    class ClassifierBase {
+        <<abstract>>
+        +list classes
+        #_set_classes(classes)
+        #_make_classifications(probabilities)
+    }
+    class TaxonomyRollup {
+        +apply(probabilities, conf_limit) list
+    }
+
+    class UltralyticsMixin["_UltralyticsMixin"] {
+        #_load_model(weights)
+        #_run_yolo(image)
+    }
+    class SpeciesnetSdkMixin["_SpeciesnetSdkMixin"] {
+        #_construct_sdk(sdk_class, weights)$
+    }
+    class OnnxModelMixin["_OnnxModelMixin"] {
+        #_load_model(weights)
+        #_set_manifest_classes(classes)*
+    }
+
+    class YoloDetector
+    class SpeciesnetDetector
+    class OnnxDetector
+    class YoloClassifier
+    class SpeciesnetClassifier
+    class OnnxClassifier
+
+    ModelBase <|-- DetectorBase
+    ModelBase <|-- ClassifierBase
+    DetectorBase <|-- YoloDetector
+    DetectorBase <|-- SpeciesnetDetector
+    DetectorBase <|-- OnnxDetector
+    ClassifierBase <|-- YoloClassifier
+    ClassifierBase <|-- SpeciesnetClassifier
+    ClassifierBase <|-- OnnxClassifier
+    ClassifierBase *-- TaxonomyRollup
+    UltralyticsMixin <|-- YoloDetector
+    UltralyticsMixin <|-- YoloClassifier
+    SpeciesnetSdkMixin <|-- SpeciesnetDetector
+    SpeciesnetSdkMixin <|-- SpeciesnetClassifier
+    OnnxModelMixin <|-- OnnxDetector
+    OnnxModelMixin <|-- OnnxClassifier
+```
+
+#### ONNX bundle
+
+The ONNX adapters share one loading path: the bundle is resolved and validated first, then the runner is built from its manifest.
+
+```mermaid
+classDiagram
+    direction LR
+
+    class OnnxModelMixin["_OnnxModelMixin"] {
+        #_load_model(weights)
+    }
+    class OnnxBundle {
+        <<frozen dataclass>>
+        +Manifest manifest
+        +Path graph_path
+        +str weights
+        +str card
+        +load(role, bundle_path, hf_repo, hf_revision)$ OnnxBundle
+    }
+    class BundleSource["_BundleSource"] {
+        <<frozen dataclass>>
+        +select(local, repo, revision)$ BundleSource
+        +file(filename) Path
+        +describe(filename) str
+    }
+    class Manifest["_Manifest"] {
+        +int schema_version
+        +str role
+        +ModelInfo info
+        +str model_file
+        +dict opsets
+        +input / output tensor specs
+        +classes
+        +preprocessing
+    }
+    class OnnxRunner {
+        +Transform transform
+        +run(image_tensor) Tensor
+    }
+
+    OnnxModelMixin ..> OnnxBundle : loads
+    OnnxModelMixin ..> OnnxRunner : builds
+    OnnxBundle *-- Manifest
+    OnnxBundle ..> BundleSource : reads files via
+    OnnxRunner ..> Manifest : validates graph against
+```
+
+#### Session, services and schemas
+
+The services are plain functions, so only the stateful `Session` appears here. The schemas are the API contract: `Session.info()` produces `SessionInfo`, and `analyze_images` produces `AnalyzeResponse`.
+
+```mermaid
+classDiagram
+    direction LR
+
+    class Settings {
+        +int ML_PIPELINE_PORT
+        +Path DETECTOR_CONFIG
+        +Path CLASSIFIER_CONFIG
+    }
+    class ModelConfig {
+        <<frozen dataclass>>
+        +dict values
+        +str source
+        +from_file(path)$ ModelConfig
+        +from_request(values)$ ModelConfig
+    }
+    class Session {
+        <<frozen dataclass>>
+        +DetectorBase detector
+        +ClassifierBase classifier
+        +ModelConfig detector_config
+        +ModelConfig classifier_config
+        +datetime created_at
+        +build(detector_config, classifier_config)$ Session
+        +info() SessionInfo
+    }
+
+    class SessionRequest {
+        +dict detector
+        +dict classifier
+    }
+    class SessionInfo {
+        +datetime created_at
+        +list models
+    }
+    class ModelCard {
+        +str type
+        +ModelInfo info
+        +str source
+        +float conf_limit
+        +str weights
+        +str card
+    }
+    class DetectorCard {
+        +list labels
+    }
+    class ClassifierCard {
+        +int num_classes
+    }
+
+    class AnalyzeRequest {
+        +list image_paths
+    }
+    class AnalyzeResponse {
+        +list results
+    }
+    class ImageResult {
+        +str image_path
+        +ModelInfo detection_model
+        +ModelInfo classification_model
+        +str error
+    }
+    class Detection {
+        +str detected_class
+        +float confidence
+    }
+    class BoundingBox {
+        +float x_min, y_min, x_max, y_max
+    }
+    class Taxon
+    class Classification {
+        +float confidence
+    }
+    class ModelInfo {
+        +str name
+        +str version
+        +str description
+    }
+
+    Session o-- ModelConfig
+    Session ..> SessionInfo : info()
+    ModelConfig ..> Settings : file path from
+    SessionInfo *-- ModelCard
+    ModelCard <|-- DetectorCard
+    ModelCard <|-- ClassifierCard
+    ModelCard o-- ModelInfo
+    AnalyzeResponse *-- ImageResult
+    ImageResult *-- Detection
+    ImageResult o-- ModelInfo
+    Detection *-- BoundingBox
+    Detection *-- Classification
+    Taxon <|-- Classification
+```
+
+### Flow of configuration and data
+
+Configuration decides which models run; data (images) flows through them per request. The two meet in the **session**, which is the only state the service keeps.
+
+```mermaid
+flowchart TB
+    subgraph inputs["Inputs"]
+        env["Environment<br/>DETECTOR_CONFIG, CLASSIFIER_CONFIG,<br/>ML_PIPELINE_PORT"]
+        yaml["Model config files<br/>configs/*.yaml"]
+        sessionBody["POST /api/v1/session body<br/>optional detector / classifier configs"]
+        artifacts[("Model artifacts<br/>local files, ONNX bundles,<br/>Hugging Face Hub, Kaggle and GitHub<br/>via the SpeciesNet SDK, ultralytics assets")]
+        analyzeBody["POST /api/v1/analyze body<br/>absolute image paths"]
+        imageFiles[("Image files")]
+    end
+
+    subgraph configFlow["Configuration flow: building the session"]
+        settings["Settings"]
+        buildSession["build_session<br/>uploaded config, else the file<br/>named by the role's env setting"]
+        modelConfig["ModelConfig<br/>values + source"]
+        sessionBuild["Session.build<br/>check model kinds, then build_model"]
+        models["Detector + classifier<br/>(YOLO, SpeciesNet or ONNX)"]
+        state[("app.state.session")]
+    end
+
+    subgraph dataFlow["Data flow: analysing a request"]
+        analyze["analyze_images"]
+        load["load_image<br/>RGB, EXIF orientation"]
+        detect["detector.predict"]
+        isAnimal{"detected_class<br/>== animal?"}
+        cropStep["crop(image, bbox)"]
+        classify["classifier.predict"]
+        result["ImageResult<br/>detections, classifications, error"]
+    end
+
+    subgraph outputs["Endpoints and outputs"]
+        sessionOut["GET and POST /api/v1/session<br/>model cards"]
+        analyzeOut["POST /api/v1/analyze<br/>one result per image"]
+        health["GET /health, GET /"]
+        failures["Errors<br/>503 session not buildable<br/>422 invalid config or request<br/>502 Hub download failed"]
+    end
+
+    env --> settings
+    settings --> buildSession
+    yaml --> buildSession
+    sessionBody --> buildSession
+    buildSession --> modelConfig
+    modelConfig --> sessionBuild
+    artifacts --> sessionBuild
+    sessionBuild --> models
+    sessionBuild -. "build fails" .-> failures
+    models --> state
+    state --> sessionOut
+
+    analyzeBody --> analyze
+    imageFiles --> load
+    analyze --> load
+    load --> detect
+    state -. "session" .-> detect
+    detect --> isAnimal
+    isAnimal -- "yes" --> cropStep
+    cropStep --> classify
+    state -. "session" .-> classify
+    isAnimal -- "no, e.g. human" --> result
+    classify --> result
+    load -. "file not an image" .-> result
+    result --> analyzeOut
+```
+
+The session is built on the first request that needs it (`get_session` in `api/routes.py`) or by `POST /api/v1/session`, which builds the new session completely before it replaces the running one.
+
+| Situation | Response |
+| --- | --- |
+| Session cannot be built on a `GET /session` or `/analyze` request (config unset, invalid, or weights not downloadable) | 503 with the reason; the next request tries again |
+| `POST /session` with an invalid config | 422; the old session keeps running |
+| `POST /session` with a failed `hf_repo` download | 502; the old session keeps running |
+| Malformed request body, empty or relative `image_paths` | 422 |
+| One image cannot be loaded (missing, not an image) | 200 with that image's `error` set and no detections |
+| A model fails on a loaded image | 500 (a server fault, not handled per image) |
+
+### Adding a model type
+
+1. Subclass `DetectorBase` or `ClassifierBase` in `models/model.py` and implement `_load_model` and `_infer`. Use `_make_detections` or `_make_classifications` for confidence filtering, sorting and labelling. Validate constructor arguments before calling `super().__init__`, so configuration errors surface before any download.
+2. Register the class name in `model_class_of`, which is the single place that maps the config key `type` to a class.
+3. Add tests first, following the workflow in [AGENTS.md](AGENTS.md#workflow), and describe the new config keys in this README.
