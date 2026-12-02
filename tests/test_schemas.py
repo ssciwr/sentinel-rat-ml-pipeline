@@ -4,6 +4,8 @@ import json
 from datetime import UTC, datetime
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from pydantic import ValidationError
 
 from ml_pipeline.schemas.analysis import Classification, Taxon
@@ -33,6 +35,42 @@ def test_taxon_rejects_unknown_keys():
     """A misspelled taxonomy key in a config is an error, not silently dropped."""
     with pytest.raises(ValidationError):
         Taxon(genus="Rattus", specis="norvegicus")
+
+
+TAXON_FIELDS = list(BROWN_RAT)
+# names containing text; leading or trailing whitespace around text is not part of the rules
+NAMES = st.text(alphabet=st.characters(categories=["L"]), min_size=1, max_size=8)
+# no text at all: empty or whitespace only
+BLANKS = st.text(alphabet=" \t\n\r\f\v", max_size=6)
+# any subset of the fields, each a name or None (the others are missing)
+TAXON_VALUES = st.fixed_dictionaries({}, optional=dict.fromkeys(TAXON_FIELDS, NAMES | st.none()))
+TAXON_TYPES = [
+    pytest.param(Taxon, id="taxon"),
+    pytest.param(lambda **fields: Classification(confidence=0.5, **fields), id="classification"),
+]
+
+
+@pytest.mark.parametrize("build", TAXON_TYPES)
+@settings(deadline=None)
+@given(values=TAXON_VALUES, field=st.sampled_from(TAXON_FIELDS), blank=BLANKS)
+def test_blank_string_in_any_taxon_field_is_rejected(build, values, field, blank):
+    """An empty or whitespace-only string is an error naming its field, whatever the other fields hold;
+    ValidationError is a ValueError."""
+    with pytest.raises(ValueError) as raised:
+        build(**values | {field: blank})
+
+    assert isinstance(raised.value, ValidationError)
+    assert (field,) in [error["loc"] for error in raised.value.errors()]
+
+
+@pytest.mark.parametrize("build", TAXON_TYPES)
+@settings(deadline=None)
+@given(values=TAXON_VALUES)
+def test_none_or_missing_taxon_fields_are_accepted(build, values):
+    """Unknown ranks are None or absent; names are kept as given."""
+    taxon = build(**values)
+
+    assert {field: getattr(taxon, field) for field in TAXON_FIELDS} == dict.fromkeys(TAXON_FIELDS) | values
 
 
 def test_classification_json_is_unchanged_by_taxon_base():

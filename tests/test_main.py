@@ -11,9 +11,11 @@ from huggingface_hub import constants as hub_constants
 
 from ml_pipeline.config import settings
 from ml_pipeline.main import app
+from tests import tiny_models
 from tests.service_support import (
     ANIMAL_BOX,
     CLASSIFIER_INFO,
+    COLOUR_TAXA,
     DETECTOR_INFO,
     HUMAN_BOX,
     RED_TAXON,
@@ -318,6 +320,22 @@ def test_post_session_with_invalid_config_is_rejected_and_keeps_the_old_session(
     uploaded = make_config(*(config_values(path) for path in service_configs))
 
     response = client.post("/api/v1/session", json={role: uploaded})
+
+    assert response.status_code == 422
+    assert response.json()["detail"]
+    assert client.get("/api/v1/session").json() == old
+
+
+def test_post_session_with_gapped_classifier_taxonomy_is_rejected(client, service_configs, tmp_path) -> None:
+    """A classifier taxonomy with a gap (class_name and genus, nothing between) gives 422; the
+    running session stays."""
+    _, classifier_config = service_configs
+    old = client.get("/api/v1/session").json()
+    gapped = [COLOUR_TAXA[0], {"class_name": "Mammalia", "genus": "Mus"}, COLOUR_TAXA[2]]
+    bundle = tiny_models.write_colour_classifier(tmp_path / "gapped", info=CLASSIFIER_INFO, classes=gapped)
+    uploaded = config_values(classifier_config) | {"bundle_path": str(bundle)}
+
+    response = client.post("/api/v1/session", json={"classifier": uploaded})
 
     assert response.status_code == 422
     assert response.json()["detail"]

@@ -10,6 +10,7 @@ Models take one in-memory RGB PIL image per `predict` call; loading files is the
 """
 
 import os
+import re
 import socket
 from pathlib import Path
 
@@ -43,6 +44,7 @@ from ml_pipeline.models.model import (
 )
 from ml_pipeline.schemas.analysis import BoundingBox, Classification, Detection, ModelInfo, Taxon
 from tests import tiny_models
+from tests.taxonomy_support import deepest_rank, probability_vector, weighted_taxa
 
 PROPERTY_SETTINGS = settings(deadline=None, max_examples=25)
 
@@ -155,6 +157,11 @@ def placeholder_taxa(count: int) -> list[dict]:
     return [{"genus": f"Genus{i}", "species": f"species{i}"} for i in range(count)]
 
 
+def assert_rolled_up_passes(classifications: list[Classification], conf_limit: float) -> None:
+    """Rolled-up sums are float64 and may lie up to one millionth (relative) below conf_limit."""
+    assert all(c.confidence >= conf_limit * (1 - 1e-6) for c in classifications)
+
+
 def assert_classifier_payload(
     probs: torch.Tensor,
     classifications: list[Classification],
@@ -163,22 +170,28 @@ def assert_classifier_payload(
     sum_atol: float,
 ) -> None:
     """Shared classifier invariants for one image: a CPU probability vector over all classes
-    summing to 1, and classifications sorted descending, all >= conf_limit, complete w.r.t.
-    conf_limit, each carrying the taxonomy and probability of its output index.
+    summing to 1, and classifications sorted descending. If any class passes conf_limit, they
+    are complete w.r.t. it, each carrying the taxonomy and probability of its output index;
+    otherwise they can only be rolled-up entries above species level.
     (Species names are unique within every taxonomy used here.)"""
     assert probs.shape == (len(taxa),)
     assert probs.device.type == "cpu"
     assert torch.isclose(probs.sum(), torch.tensor(1.0), atol=sum_atol)
     confidences = [c.confidence for c in classifications]
     assert confidences == sorted(confidences, reverse=True)
-    assert all(c >= conf_limit for c in confidences)
-    assert len(classifications) == int((probs >= conf_limit).sum())
-    species = [taxon["species"] for taxon in taxa]
-    for classification in classifications:
-        assert isinstance(classification, Classification)
-        index = species.index(classification.species)
-        assert classification.confidence == pytest.approx(float(probs[index]))
-        assert classification.model_dump(exclude={"confidence"}) == Taxon(**taxa[index]).model_dump()
+    assert all(isinstance(c, Classification) for c in classifications)
+    passing = int((probs >= conf_limit).sum())
+    if passing == 0:
+        assert_rolled_up_passes(classifications, conf_limit)
+        assert all(c.species is None and c.common_name is None for c in classifications)
+    else:
+        assert all(c >= conf_limit for c in confidences)
+        assert len(classifications) == passing
+        species = [taxon["species"] for taxon in taxa]
+        for classification in classifications:
+            index = species.index(classification.species)
+            assert classification.confidence == pytest.approx(float(probs[index]))
+            assert classification.model_dump(exclude={"confidence"}) == Taxon(**taxa[index]).model_dump()
 
 
 def assert_detector_payload(scores: torch.Tensor, detections: list[Detection], conf_limit: float) -> None:
@@ -338,6 +351,21 @@ def test_onnx_classifier_contract_violations_raise(tmp_path, colour_images, outp
     )
     with pytest.raises(ValueError):
         build_model(_onnx_config(bundle, "classifier")).predict(colour_images[0])
+
+
+def test_onnx_classifier_rolls_up_when_no_class_passes(tmp_path, colour_images):
+    """The two Rattus species pass only together, as their genus; the probabilities stay raw."""
+    bundle = tiny_models.write_constant_bundle(
+        tmp_path / "classifier", role="classifier", info=INFO, classes=TAXA, output=[[0.35, 0.35, 0.3]]
+    )
+
+    probs, classifications = build_model(_onnx_config(bundle, "classifier", conf_limit=0.5)).predict(colour_images[0])
+
+    assert probs.tolist() == pytest.approx([0.35, 0.35, 0.3])
+    (rolled_up,) = classifications
+    genus = Taxon(**TAXA[0] | {"species": None, "common_name": None})
+    assert rolled_up.model_dump(exclude={"confidence"}) == genus.model_dump()
+    assert rolled_up.confidence == pytest.approx(0.7)
 
 
 @pytest.mark.parametrize(
@@ -501,7 +529,7 @@ def test_model_info_is_kept(role, colour_classifier_bundle, fixed_detector_bundl
     assert build_model(_onnx_config(bundle, role)).info == ModelInfo(**INFO)
 
 
-@pytest.mark.parametrize("key", ["info", "preprocessing", "classes", "calibration"])
+@pytest.mark.parametrize("key", ["info", "preprocessing", "classes"])
 def test_onnx_model_requires_manifest_keys(mutable_classifier_bundle, key):
     """Required metadata and preprocessing keys cannot be omitted."""
     config = mutable_classifier_bundle / "config.yaml"
@@ -1175,6 +1203,12 @@ def speciesnet_stub(monkeypatch):
     return stub
 
 
+def test_model_without_bundle_gets_a_default_card(speciesnet_stub):
+    """Models without a bundle README get a card built from their info and weights."""
+    model = SpeciesnetDetector(info=INFO, preprocessing={}, conf_limit=0.1)
+    assert model.card == f"# tiny-model\n\nVersion: 0\n\ntest model\n\nWeights: {model.weights}\n"
+
+
 def test_speciesnet_label_set():
     """SpeciesNet's detector emits exactly these labels."""
     assert tuple(SpeciesnetDetector.LABELS) == ("animal", "human", "vehicle")
@@ -1426,9 +1460,10 @@ def labelled_scores(draw):
 @given(case=labelled_scores(), conf_limit=st.floats(0.0, 1.0, width=32))
 def test_speciesnet_classifier_reorders_and_filters_any_scores(colour_images, case, conf_limit):
     """For any labels and scores (ties included): the probability vector is the scores in label
-    order, and the classifications are exactly the scores >= conf_limit, descending, each with
-    the taxonomy of its own label. The SDK's softmax scores are taken as given, so the drawn
-    scores need not sum to 1."""
+    order; if any score passes conf_limit, the classifications are exactly the scores >=
+    conf_limit, descending, each with the taxonomy of its own label, otherwise only rolled-up
+    entries >= conf_limit. The SDK's softmax scores are taken as given, so the drawn scores need
+    not sum to 1."""
     labels, scores = case
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(
@@ -1439,12 +1474,74 @@ def test_speciesnet_classifier_reorders_and_filters_any_scores(colour_images, ca
 
     assert probs.tolist() == pytest.approx(scores)
     expected = sorted((score for score in scores if score >= conf_limit), reverse=True)
-    assert [c.confidence for c in classifications] == pytest.approx(expected)
-    # taxonomy per label (as a multiset: the order between tied scores is open)
-    expected_pairs = sorted(
-        (label.split(";")[4], score) for label, score in zip(labels, scores) if score >= conf_limit
-    )
-    assert sorted((c.genus, c.confidence) for c in classifications) == pytest.approx(expected_pairs)
+    if expected:
+        assert [c.confidence for c in classifications] == pytest.approx(expected)
+        # taxonomy per label (as a multiset: the order between tied scores is open)
+        expected_pairs = sorted(
+            (label.split(";")[4], score) for label, score in zip(labels, scores) if score >= conf_limit
+        )
+        assert sorted((c.genus, c.confidence) for c in classifications) == pytest.approx(expected_pairs)
+    else:
+        confidences = [c.confidence for c in classifications]
+        assert confidences == sorted(confidences, reverse=True)
+        assert_rolled_up_passes(classifications, conf_limit)
+        assert all(c.species is None and c.common_name is None for c in classifications)
+
+
+@pytest.mark.parametrize(
+    ("conf_limit", "taxon", "confidence"),
+    [
+        # the two family-level sciuridae classes pass together
+        (0.42, Taxon(class_name="mammalia", order="rodentia", family="sciuridae"), 0.45),
+        # only with the muridae species, one level further up
+        (0.5, Taxon(class_name="mammalia", order="rodentia"), 0.85),
+    ],
+    ids=["family", "order"],
+)
+def test_speciesnet_classifier_rolls_up_when_no_class_passes(
+    speciesnet_classifier_stub, colour_images, conf_limit, taxon, confidence
+):
+    """No label passes on its own: the label taxonomy is summed upward; the probabilities stay raw."""
+    probs, classifications = make_speciesnet_classifier(conf_limit=conf_limit).predict(colour_images[0])
+
+    assert probs.tolist() == pytest.approx(SPECIESNET_SCORES)
+    (rolled_up,) = classifications
+    assert rolled_up.model_dump(exclude={"confidence"}) == taxon.model_dump()
+    assert rolled_up.confidence == pytest.approx(confidence)
+
+
+def _label_line(index: int, taxon: Taxon) -> str:
+    """The SDK label line of a taxon (which has no kingdom or phylum field)."""
+    fields = (taxon.class_name, taxon.order, taxon.family, taxon.genus, taxon.species, taxon.common_name)
+    return ";".join([f"u{index}", *(field or "" for field in fields)])
+
+
+@PROPERTY_SETTINGS
+@given(case=weighted_taxa(), data=st.data())
+def test_speciesnet_classifier_reports_passing_classes_or_one_higher_level(colour_images, case, data):
+    """For any gap-free hierarchy and normalised probabilities: if classes pass conf_limit, they
+    are the result, as without a rollup; otherwise all entries pass it and share one rank depth."""
+    drawn_taxa, weights = case
+    taxa = [taxon.model_copy(update={"kingdom": None, "phylum": None}) for taxon in drawn_taxa]
+    labels = [_label_line(index, taxon) for index, taxon in enumerate(taxa)]
+    total = sum(weights)
+    conf_limit = (data.draw(st.integers(0, total - 1), label="limit weight") + 0.5) / total
+    scores = probability_vector(weights).tolist()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            "ml_pipeline.models.model.SpeciesNetClassifier",
+            make_speciesnet_classifier_stub(labels=labels, scores=scores),
+        )
+        _, classifications = make_speciesnet_classifier(conf_limit=conf_limit).predict(colour_images[0])
+
+    # stable sort: equal probabilities keep class-index order
+    passing = sorted((i for i, score in enumerate(scores) if score >= conf_limit), key=lambda i: -scores[i])
+    if passing:
+        assert classifications == [Classification(**taxa[i].model_dump(), confidence=scores[i]) for i in passing]
+    else:
+        assert_rolled_up_passes(classifications, conf_limit)
+        assert len({deepest_rank(c) for c in classifications}) <= 1
+        assert all(c.species is None and c.common_name is None for c in classifications)
 
 
 def test_speciesnet_classifier_asks_for_all_classes_of_the_whole_crop(speciesnet_classifier_stub, colour_images):
@@ -1494,6 +1591,18 @@ def test_speciesnet_classifier_rejects_duplicate_label_lines(monkeypatch):
     )
     with pytest.raises(ValueError, match="unique"):
         make_speciesnet_classifier()
+
+
+def test_speciesnet_classifier_rejects_a_taxonomy_gap(monkeypatch):
+    """A label with an order and a genus but no family is a gap; the error names the class index
+    and the missing rank."""
+    monkeypatch.setattr(
+        "ml_pipeline.models.model.SpeciesNetClassifier",
+        make_speciesnet_classifier_stub(labels=["u0;;;;;;blank", "u1;mammalia;rodentia;;rattus;;"], scores=[0.5, 0.5]),
+    )
+    with pytest.raises(ValueError, match=r"\bfamily\b") as raised:
+        make_speciesnet_classifier()
+    assert re.search(r"\b1\b", str(raised.value))
 
 
 def _incomplete_info_json(*args, **kwargs):

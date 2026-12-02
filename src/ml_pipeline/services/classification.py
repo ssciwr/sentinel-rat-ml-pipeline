@@ -14,7 +14,8 @@ def classify_species(classifier: ClassifierBase, crop: Image.Image) -> list[Clas
         crop: The RGB image region of the detection.
 
     Returns:
-        Species candidates above the classifier's confidence limit, most likely first.
+        Candidates reaching the classifier's confidence limit, most likely first: species classes
+        or, if none reaches it, higher taxa.
     """
     _, classifications = classifier.predict(crop)
     return classifications

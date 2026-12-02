@@ -123,6 +123,7 @@ class Session:
             source=self.detector_config.source,
             conf_limit=self.detector.conf_limit,
             weights=self.detector.weights,
+            card=self.detector.card,
             labels=self.detector.output_labels,
         )
         classifier_card = ClassifierCard(
@@ -132,6 +133,7 @@ class Session:
             source=self.classifier_config.source,
             conf_limit=self.classifier.conf_limit,
             weights=self.classifier.weights,
+            card=self.classifier.card,
             num_classes=len(self.classifier.classes),
         )
         return SessionInfo(created_at=self.created_at, models=[detector_card, classifier_card])

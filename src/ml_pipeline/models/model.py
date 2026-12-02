@@ -11,7 +11,8 @@ Every model follows one contract:
 - preprocessing uses the model's torchvision v2 transforms or the backend's built-in transforms;
 - `predict(image)` takes one RGB PIL image (loading files is the caller's job), preprocesses it,
   runs the model and returns `(probabilities, payload)`: detectors return box scores and labelled
-  `Detection`s, classifiers return the full probability vector and `Classification`s.
+  `Detection`s, classifiers return the full probability vector and `Classification`s (of the
+  classes that reach the confidence limit or, if none does, of higher taxa, see `models.rollup`).
 
 There is no batching: every call processes one image. All inference runs on CPU.
 """
@@ -35,6 +36,7 @@ from ultralytics import YOLO
 from ultralytics.utils.downloads import GITHUB_ASSETS_NAMES
 
 from ml_pipeline.models.artifacts import WeightsDownloadError
+from ml_pipeline.models.rollup import TaxonomyRollup
 from ml_pipeline.schemas.analysis import BoundingBox, Classification, Detection, ModelInfo, Taxon
 
 # Type checkers need the runner type without importing the native runtime at startup.
@@ -162,6 +164,17 @@ def _describe_weights(
         return f"hf:{hf_repo}/{hf_filename}@{hf_revision}"
 
 
+def _default_card(info: ModelInfo, weights: str) -> str:
+    """A simple model card text for models without a bundle README: name, version, description, weights."""
+    lines = [f"# {info.name}"]
+    if info.version is not None:
+        lines.append(f"Version: {info.version}")
+    if info.description is not None:
+        lines.append(info.description)
+    lines.append(f"Weights: {weights}")
+    return "\n\n".join(lines) + "\n"
+
+
 def _validate_conf_limit(conf_limit: Any) -> None:
     """Reject non-numeric confidence limits and values outside [0, 1] (including NaN)."""
     if isinstance(conf_limit, bool) or not isinstance(conf_limit, (int, float)):
@@ -230,7 +243,7 @@ class ModelBase[T](ABC):
     Args:
         info: Name, version and description of the model (a `ModelInfo` or its mapping).
         preprocessing: torchvision v2 transforms, see `build_transform`. Required; may be empty.
-        conf_limit: Minimum confidence in [0, 1] of returned boxes / classes.
+        conf_limit: Minimum confidence in [0, 1] of returned boxes / classifications.
         model_path: Local weights or backend identifier.
         hf_repo: Hugging Face Hub repository with the weights (instead of `model_path`).
         hf_filename: File in `hf_repo`.
@@ -261,6 +274,7 @@ class ModelBase[T](ABC):
         self.transform = build_transform(preprocessing)
         weights = resolve_weights(model_path, hf_repo, hf_filename, hf_revision)
         self.weights = _describe_weights(model_path, hf_repo, hf_filename, hf_revision)
+        self.card = _default_card(self.info, self.weights)
         self.model = self._load_model(weights)
 
     def predict(self, image: Image.Image) -> tuple[torch.Tensor, list[T]]:
@@ -272,8 +286,9 @@ class ModelBase[T](ABC):
         Returns:
             `(probabilities, payload)` with CPU tensors. Detectors: 1-D tensor of the kept box
             scores and the `Detection` list in the same (descending) order. Classifiers: the full
-            probability vector and the `Classification` list of classes with probability
-            >= `conf_limit`, descending.
+            probability vector and the `Classification` list, descending, of the classes with
+            probability >= `conf_limit` or, if there are none, of the higher taxa whose summed
+            probability reaches it (see `TaxonomyRollup`).
 
         Raises:
             TypeError: `image` is not a PIL image, or the preprocessing produced inputs the
@@ -369,6 +384,9 @@ class DetectorBase(ModelBase[Detection]):
 class ClassifierBase(ModelBase[Classification]):
     """Classifiers: `predict` returns probability vectors and taxonomy-carrying classifications.
 
+    If no single class reaches `conf_limit`, the classifications are the higher taxa whose summed
+    probability does (see `TaxonomyRollup`); the probability vector is not changed by this.
+
     `classes` holds one `Taxon` per model output index. Subclasses set it with `_set_classes`:
     from their config before loading (YOLO, ONNX), or from the loaded model (SpeciesNet, whose
     label file carries the taxonomy). See `ModelBase` for the arguments.
@@ -381,7 +399,8 @@ class ClassifierBase(ModelBase[Classification]):
 
         Raises:
             TypeError: `classes` is not a list.
-            ValueError: `classes` is empty or a taxonomy entry is invalid.
+            ValueError: `classes` is empty, or a taxonomy entry is invalid or has a gap (an
+                unknown rank between two known ranks).
         """
         if isinstance(classes, (str, Mapping)) or not isinstance(classes, Sequence):
             raise TypeError(f"classes must be a list of taxonomy entries, got {classes!r}")
@@ -389,16 +408,24 @@ class ClassifierBase(ModelBase[Classification]):
             raise ValueError("classes must have one taxonomy entry per model output")
         self.classes = [Taxon.model_validate(entry) for entry in classes]
         self._taxon_fields = [taxon.model_dump() for taxon in self.classes]
+        self._rollup = TaxonomyRollup(self.classes)
 
     def _make_classifications(self, probabilities: torch.Tensor) -> list[Classification]:
-        """Turn one `[C]` probability vector into classifications >= conf_limit, descending."""
+        """Turn one `[C]` probability vector into classifications >= conf_limit, descending: the
+        classes that reach it or, only if none does, the rolled-up higher taxa."""
         kept = torch.nonzero(probabilities >= self.conf_limit).flatten()
-        # stable sort: equal probabilities keep class-index order, so results are deterministic
-        kept = kept[torch.argsort(probabilities[kept], descending=True, stable=True)]
-        return [
-            Classification(**self._taxon_fields[index], confidence=confidence)
-            for index, confidence in zip(kept.tolist(), probabilities[kept].tolist())
-        ]
+        if len(kept) == 0:
+            return [
+                Classification(**taxon.model_dump(), confidence=confidence)
+                for taxon, confidence in self._rollup.apply(probabilities, self.conf_limit)
+            ]
+        else:
+            # stable sort: equal probabilities keep class-index order, so results are deterministic
+            kept = kept[torch.argsort(probabilities[kept], descending=True, stable=True)]
+            return [
+                Classification(**self._taxon_fields[index], confidence=confidence)
+                for index, confidence in zip(kept.tolist(), probabilities[kept].tolist())
+            ]
 
 
 # --------------------------------------------------------------------------- YOLO
@@ -481,8 +508,8 @@ class YoloClassifier(_UltralyticsMixin, ClassifierBase):
 
     Raises:
         TypeError: `classes` is not a list.
-        ValueError: `classes` is empty, has an invalid entry, or its length differs from the
-            model's number of classes.
+        ValueError: `classes` is empty, has an invalid entry or a taxonomy gap, or its length
+            differs from the model's number of classes.
     """
 
     task = "classify"
@@ -543,6 +570,7 @@ class _OnnxModelMixin:
         # The serving manifest owns the complete preprocessing recipe and artifact identity.
         self.transform = self.model.transform
         self.weights = bundle.weights
+        self.card = bundle.card
 
     def _load_model(self, weights: str | Path) -> "OnnxRunner":
         """Prepare the CPU session and validate the graph against its manifest."""
@@ -764,13 +792,14 @@ class SpeciesnetDetector(_SpeciesnetSdkMixin, DetectorBase):
 
 
 class SpeciesnetClassifier(_SpeciesnetSdkMixin, ClassifierBase):
-    """SpeciesNet's classifier component on a crop, without geofencing or taxonomic rollup.
+    """SpeciesNet's classifier component on a crop, without SpeciesNet's geofencing and rollup.
 
     Only crop classifiers (`always_crop` models such as v4.0.3a) are accepted: the pipeline
     hands over the crop of one detection, which the SDK resizes to 480x480 itself, so
     `preprocessing` must be present but empty. The taxonomy of each class comes from the
     model's label file (`uuid;class;order;family;genus;species;common name`), so there is no
-    `classes` argument; empty label fields become `None`. Inference runs on CPU.
+    `classes` argument; empty label fields become `None`. Only the simple rollup of
+    `ClassifierBase` applies. Inference runs on CPU.
 
     Kaggle models are downloaded and cached by the SDK (`kagglehub`); as for the detector, the
     SDK also fetches the MegaDetector weights listed in the model's `info.json` on first use.
@@ -780,7 +809,7 @@ class SpeciesnetClassifier(_SpeciesnetSdkMixin, ClassifierBase):
         model_path: Local SpeciesNet model folder (with `info.json`), a `kaggle:` id or an `hf:` id;
             the SDK downloads and caches remote models. Defaults to SpeciesNet v4.0.3a.
         preprocessing: Must be empty (`{}` or `None`).
-        conf_limit: Minimum class probability in [0, 1].
+        conf_limit: Minimum confidence of a classification, in [0, 1].
         hf_repo: Not supported: it fetches one file, but a SpeciesNet model is a folder (use an
             `hf:` id as `model_path` instead).
         hf_filename: Only valid with `hf_repo`.
@@ -789,8 +818,8 @@ class SpeciesnetClassifier(_SpeciesnetSdkMixin, ClassifierBase):
     Raises:
         NotImplementedError: `hf_repo` was given.
         TypeError: `preprocessing` is not a mapping.
-        ValueError: Non-empty preprocessing, a label line that is not a taxonomy, or a model
-            that is not a crop classifier.
+        ValueError: Non-empty preprocessing, a label line that is not a taxonomy or whose
+            taxonomy has a gap, or a model that is not a crop classifier.
     """
 
     DEFAULT_MODEL_PATH = "kaggle:google/speciesnet/pyTorch/v4.0.3a/1"
