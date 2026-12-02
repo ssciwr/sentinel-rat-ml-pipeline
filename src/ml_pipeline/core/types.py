@@ -1,8 +1,17 @@
 """Domain types shared by the models, the features and the API."""
 
 from dataclasses import dataclass
+from typing import Annotated, ClassVar, Self
 
-from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    RootModel,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 # only detections with this label are passed to species classification; a session's
 # detector must be able to output it
@@ -61,6 +70,50 @@ class Taxon(BaseModel):
                 f"{info.field_name} must not be blank; use null for an unknown name"
             )
         return name
+
+
+class Taxonomy(RootModel[Annotated[list[Taxon], Field(min_length=1)]]):
+    """The taxonomy of a classifier: one `Taxon` per model output index, in order.
+
+    It is validated where the taxonomy enters the service (a config, a bundle manifest, a label
+    file), so whoever receives a `Taxonomy` can rely on it: it is not empty, and the known ranks
+    of every entry are contiguous. Ranks above the highest and below the deepest known one may
+    be unknown.
+
+    Attributes:
+        root: The taxon of each class index.
+
+    Raises:
+        pydantic.ValidationError: The list is empty, an entry is invalid or has a gap (an unknown
+            rank between two known ranks).
+    """
+
+    # from the top level down; `common_name` is a label of a class, not a rank
+    RANKS: ClassVar[tuple[str, ...]] = (
+        "kingdom",
+        "phylum",
+        "class_name",
+        "order",
+        "family",
+        "genus",
+        "species",
+    )
+
+    @model_validator(mode="after")
+    def _reject_gaps(self) -> Self:
+        """Reject an entry with an unknown rank between two known ones: the rollup node of such
+        a class at the missing level would be undefined."""
+        for index, taxon in enumerate(self.root):
+            names = [getattr(taxon, rank) for rank in self.RANKS]
+            known = [depth for depth, name in enumerate(names) if name is not None]
+            # empty for a rankless entry, which is valid
+            span = range(min(known, default=0), max(known, default=0))
+            missing = [self.RANKS[depth] for depth in span if names[depth] is None]
+            if missing:
+                raise ValueError(
+                    f"the taxonomy of class index {index} has a gap: {', '.join(missing)} unknown between known ranks"
+                )
+        return self
 
 
 class Classification(Taxon):

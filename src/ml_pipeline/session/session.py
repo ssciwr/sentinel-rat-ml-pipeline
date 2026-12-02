@@ -7,13 +7,10 @@ from pathlib import Path
 from typing import Any, Self
 
 from ml_pipeline.core.classifier import Classifier
+from ml_pipeline.core.config import ClassifierConfig, DetectorConfig, ModelConfig
 from ml_pipeline.core.detector import Detector
 from ml_pipeline.core.types import CLASSIFIED_LABEL
-from ml_pipeline.models.model import (
-    build_model,
-    model_class_of,
-    read_config,
-)
+from ml_pipeline.models.model import build_model, parse_config, read_config
 from ml_pipeline.session.schemas import ClassifierCard, DetectorCard, SessionInfo
 
 
@@ -90,10 +87,11 @@ class Session:
     ) -> Self:
         """Build both models.
 
-        Both configs' model kinds are checked before either model is loaded, so a swapped config
-        fails before a possibly large download. The detector is built next and must be able to
-        output the `animal` label (only those detections are classified); this is checked before
-        the classifier is built, so a bad detector fails before the classifier's download.
+        Both configs are parsed and their roles checked before either model is loaded, so an
+        invalid or swapped config fails before a possibly large download. The detector is built
+        next and must be able to output the `animal` label (only those detections are
+        classified); this is checked before the classifier is built, so a bad detector fails
+        before the classifier's download.
 
         Args:
             detector_config: Config of the detector.
@@ -103,22 +101,24 @@ class Session:
             The new session, created now (UTC).
 
         Raises:
-            ValueError: The detector's output labels (with `label_map` applied) lack `animal`, or a
-                config is invalid (see below).
-            TypeError: A config names a model of the other kind, or has missing/unknown keys.
-            ValueError, OSError, ImportError, RuntimeError: A config is invalid or its weights cannot
-                be loaded (see `ml_pipeline.models.model.build_model`).
+            ValueError: A config is invalid (`pydantic.ValidationError` or an unknown `type`), or
+                the detector's output labels (with `label_map` applied) lack `animal`.
+            TypeError: A config names a model of the other kind.
+            ValueError, TypeError, OSError, ImportError, RuntimeError: The weights of a model
+                cannot be loaded (see `ml_pipeline.models.model.build_model`).
             WeightsDownloadError: Weights could not be downloaded from the Hugging Face Hub.
         """
-        _check_kind(detector_config, Detector, "detector")
-        _check_kind(classifier_config, Classifier, "classifier")
-        detector = build_model(detector_config.values)
+        detector_settings = parse_config(detector_config.values)
+        classifier_settings = parse_config(classifier_config.values)
+        _check_role(detector_settings, DetectorConfig, "detector")
+        _check_role(classifier_settings, ClassifierConfig, "classifier")
+        detector = build_model(detector_settings)
         if CLASSIFIED_LABEL not in detector.output_labels:
             raise ValueError(
                 f"the detector must output the {CLASSIFIED_LABEL!r} label, because only those "
                 f"detections are classified; its labels are {detector.output_labels}"
             )
-        classifier = build_model(classifier_config.values)
+        classifier = build_model(classifier_settings)
         return cls(
             detector=detector,
             classifier=classifier,
@@ -158,12 +158,11 @@ class Session:
         )
 
 
-def _check_kind(config: ConfigSource, kind: type, role: str) -> None:
-    """Raise TypeError unless the config's `type` names a model of the given kind."""
-    model_class = model_class_of(config.values)
-    if not issubclass(model_class, kind):
+def _check_role(config: ModelConfig, role_config: type[ModelConfig], role: str) -> None:
+    """Raise TypeError unless the parsed config is one of the given role."""
+    if not isinstance(config, role_config):
         raise TypeError(
-            f"the {role} config names a {model_class.__name__}, which is not a {role}"
+            f"the {role} config names a {config.type}, which is not a {role}"
         )
 
 
@@ -185,8 +184,9 @@ def build_session(detector: ConfigSource, classifier: ConfigSource) -> Session:
     try:
         return Session.build(detector, classifier)
     except (OSError, ValueError, TypeError, ImportError, RuntimeError) as error:
-        # anticipated: every way a config can be invalid or point at unusable weights, including
-        # download failures inside the SpeciesNet SDK (OSErrors), hf_repo for SpeciesNet
-        # (NotImplementedError, a RuntimeError). WeightsDownloadError is none of these and
-        # passes through for its own handling.
+        # anticipated: every way a config can be invalid (ValueError, including pydantic's
+        # ValidationError, or TypeError) or point at unusable weights, including download
+        # failures inside the SpeciesNet SDK (OSErrors), bad transform arguments (TypeError)
+        # and missing or failing backend libraries (ImportError, RuntimeError).
+        # WeightsDownloadError is none of these and passes through for its own handling.
         raise SessionConfigError(f"{type(error).__name__}: {error}") from error

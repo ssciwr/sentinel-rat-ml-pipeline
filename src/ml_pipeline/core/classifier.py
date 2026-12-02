@@ -1,14 +1,13 @@
 """The classifier abstraction: taxonomy-carrying classifications above a confidence limit."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
 
 import torch
 from PIL import Image
 
 from ml_pipeline.core.image_check import require_rgb_image
 from ml_pipeline.core.rollup import TaxonomyRollup
-from ml_pipeline.core.types import Classification, ModelMeta, Taxon
+from ml_pipeline.core.types import Classification, ModelMeta, Taxonomy
 
 
 class Classifier(ABC):
@@ -20,23 +19,17 @@ class Classifier(ABC):
 
     Args:
         meta: Name, confidence limit, weights and card of the model.
-        classes: One `Taxon` per model output index, in order.
+        classes: One taxon per model output index, in order.
 
     Attributes:
         meta: The model's metadata.
-        classes: The taxon of each model output index.
-
-    Raises:
-        ValueError: `classes` is empty, or the taxonomy has a gap (an unknown rank between two
-            known ranks).
+        classes: The taxon of each model output index (a list).
     """
 
-    def __init__(self, *, meta: ModelMeta, classes: Sequence[Taxon]):
-        if len(classes) == 0:
-            raise ValueError("classes must have one taxonomy entry per model output")
+    def __init__(self, *, meta: ModelMeta, classes: Taxonomy):
         self.meta = meta
-        self.classes = list(classes)
-        self._rollup = TaxonomyRollup(self.classes)
+        self.classes = classes.root
+        self._rollup = TaxonomyRollup(classes)
 
     def predict(self, image: Image.Image) -> tuple[torch.Tensor, list[Classification]]:
         """Classify one image.

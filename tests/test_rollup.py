@@ -4,7 +4,6 @@ The classifier calls the rollup only when no single class passes `conf_limit`, s
 apply it only to such probability vectors.
 """
 
-import re
 from collections import Counter
 
 import pytest
@@ -13,11 +12,10 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from ml_pipeline.core.rollup import TaxonomyRollup
-from ml_pipeline.core.types import Taxon
+from ml_pipeline.core.types import Taxon, Taxonomy
 from tests.taxonomy_support import (
     RANKS,
     deepest_rank,
-    gap_free_taxa,
     probability_vector,
     weighted_taxa,
 )
@@ -48,9 +46,7 @@ def _roll_up(
     taxa: list[dict], probabilities: list[float], conf_limit: float
 ) -> list[tuple[Taxon, float]]:
     """Apply the rollup of a taxonomy to one probability vector."""
-    return TaxonomyRollup([Taxon(**taxon) for taxon in taxa]).apply(
-        torch.tensor(probabilities), conf_limit
-    )
+    return TaxonomyRollup(Taxonomy(taxa)).apply(torch.tensor(probabilities), conf_limit)
 
 
 def _assert_rolled_up(
@@ -246,7 +242,9 @@ def test_node_sums_of_a_level_add_up_to_the_ranked_probability(case):
         weight for taxon, weight in zip(taxa, weights) if taxon.common_name != "blank"
     )
 
-    result = TaxonomyRollup(taxa).apply(probability_vector(weights), 19.5 / total)
+    result = TaxonomyRollup(Taxonomy(taxa)).apply(
+        probability_vector(weights), 19.5 / total
+    )
 
     assert len(result) == node_count
     assert {deepest_rank(taxon) for taxon, _ in result} == {level}
@@ -280,7 +278,7 @@ def test_the_deepest_level_with_a_passing_node_is_reported(case, data):
     # at least the largest weight, so no single class passes
     limit = data.draw(st.integers(max(weights), total - 1), label="limit weight")
 
-    result = TaxonomyRollup(taxa).apply(
+    result = TaxonomyRollup(Taxonomy(taxa)).apply(
         probability_vector(weights), (limit + 0.5) / total
     )
 
@@ -298,40 +296,6 @@ def test_the_deepest_level_with_a_passing_node_is_reported(case, data):
     } == pytest.approx(expected)
     confidences = [confidence for _, confidence in result]
     assert confidences == sorted(confidences, reverse=True)
-
-
-@st.composite
-def gapped_taxonomies(draw) -> tuple[list[Taxon], Taxon, int, set[str]]:
-    """Gap-free taxonomy entries, one entry with a gap, the index to insert it at, and the
-    ranks it lacks between its highest and deepest known rank."""
-    entries = draw(st.lists(gap_free_taxa(), min_size=1, max_size=4))
-    top = draw(st.integers(0, len(RANKS) - 3))
-    bottom = draw(st.integers(top + 2, len(RANKS) - 1))
-    missing = draw(st.sets(st.sampled_from(RANKS[top + 1 : bottom]), min_size=1))
-    gapped = Taxon(
-        **{
-            rank: f"gapped {rank}"
-            for rank in RANKS[top : bottom + 1]
-            if rank not in missing
-        }
-    )
-    return entries, gapped, draw(st.integers(0, len(entries))), missing
-
-
-@PROPERTY_SETTINGS
-@given(case=gapped_taxonomies())
-def test_only_taxonomies_with_a_gap_are_rejected(case):
-    """Gap-free entries (including rankless ones and ones lacking top or bottom ranks) are
-    accepted; adding an entry with a gap is a ValueError naming its class index and a missing rank."""
-    entries, gapped, index, missing = case
-    TaxonomyRollup(entries)
-
-    with pytest.raises(ValueError) as raised:
-        TaxonomyRollup(entries[:index] + [gapped] + entries[index:])
-
-    message = str(raised.value)
-    assert re.search(rf"\b{index}\b", message)
-    assert any(re.search(rf"\b{rank}\b", message) for rank in missing)
 
 
 def _node_beside_rankless_class(
@@ -369,9 +333,7 @@ def test_node_summing_to_the_limit_on_paper_is_reported(case):
     taxa, probabilities, limit = _node_beside_rankless_class(weights, rankless_weight)
     assert probabilities.max() < limit
 
-    result = TaxonomyRollup([Taxon(**taxon) for taxon in taxa]).apply(
-        probabilities, limit
-    )
+    result = TaxonomyRollup(Taxonomy(taxa)).apply(probabilities, limit)
 
     _assert_rolled_up(result, [(PAVO, limit)])
 
@@ -383,8 +345,6 @@ def test_node_clearly_below_the_limit_is_not_reported(class_count):
         [1] * class_count, rankless_weight=1
     )
 
-    result = TaxonomyRollup([Taxon(**taxon) for taxon in taxa]).apply(
-        probabilities, node_sum * (1 + 1e-5)
-    )
+    result = TaxonomyRollup(Taxonomy(taxa)).apply(probabilities, node_sum * (1 + 1e-5))
 
     assert result == []

@@ -95,6 +95,41 @@ def test_wrong_kind_is_rejected_before_any_model_is_loaded(service_configs, tmp_
         )
 
 
+@pytest.mark.parametrize(
+    "detector_values",
+    [
+        {
+            "type": "OnnxDetector",
+            "bundle_path": "/nonexistent/detector_bundle",
+            "conf_limit": 0.5,
+        },
+        {
+            "type": "YoloDetector",
+            "info": DETECTOR_INFO,
+            "model_path": "/nonexistent/detector.pt",
+            "preprocessing": {},
+            "conf_limit": 0.5,
+        },
+    ],
+    ids=["onnx", "yolo"],
+)
+def test_both_configs_are_validated_before_any_model_is_loaded(
+    service_configs, detector_values
+):
+    """With a detector whose weights are missing and a classifier with an invalid
+    `conf_limit`, the error is the classifier's config error, not the missing file."""
+    _, classifier_config = service_configs
+    classifier_values = config_values(classifier_config) | {"conf_limit": 2.0}
+
+    with pytest.raises(SessionConfigError, match="conf_limit") as error:
+        build_session(
+            ConfigSource.from_request(detector_values),
+            ConfigSource.from_request(classifier_values),
+        )
+
+    assert "FileNotFoundError" not in str(error.value)
+
+
 def test_session_info_has_one_card_per_model(service_session, service_configs):
     """The model cards describe the running detector and classifier, detector first."""
     detector_config, classifier_config = service_configs

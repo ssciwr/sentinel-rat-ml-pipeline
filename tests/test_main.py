@@ -400,15 +400,19 @@ def _without(values: dict, key: str) -> dict:
 
 
 @pytest.mark.parametrize(
-    ("role", "make_config"),
+    ("role", "make_config", "named_in_detail"),
     [
-        ("detector", lambda det, cls: det | {"type": "ResNet"}),
-        ("detector", lambda det, cls: _without(det, "bundle_path")),
-        ("detector", lambda det, cls: det | {"batch_size": 4}),
-        ("detector", lambda det, cls: det | {"conf_limit": 2.0}),
-        ("detector", lambda det, cls: det | {"bundle_path": "/nonexistent/detector"}),
-        ("detector", lambda det, cls: cls),
-        ("classifier", lambda det, cls: det),
+        ("detector", lambda det, cls: det | {"type": "ResNet"}, "ResNet"),
+        ("detector", lambda det, cls: _without(det, "bundle_path"), "bundle_path"),
+        ("detector", lambda det, cls: det | {"batch_size": 4}, "batch_size"),
+        ("detector", lambda det, cls: det | {"conf_limit": 2.0}, "conf_limit"),
+        (
+            "detector",
+            lambda det, cls: det | {"bundle_path": "/nonexistent/detector"},
+            "/nonexistent/detector",
+        ),
+        ("detector", lambda det, cls: cls, "detector"),
+        ("classifier", lambda det, cls: det, "classifier"),
         (
             "detector",
             lambda det, cls: {
@@ -419,6 +423,7 @@ def _without(values: dict, key: str) -> dict:
                 "hf_repo": "org/speciesnet",
                 "hf_filename": "model.pt",
             },
+            "a SpeciesNet model is a folder",
         ),
     ],
     ids=[
@@ -433,16 +438,17 @@ def _without(values: dict, key: str) -> dict:
     ],
 )
 def test_post_session_with_invalid_config_is_rejected_and_keeps_the_old_session(
-    client, service_configs, role, make_config
+    client, service_configs, role, make_config, named_in_detail
 ) -> None:
-    """An invalid uploaded config gives 422 with a message; the running session stays."""
+    """An invalid uploaded config gives 422 with a message naming the problem; the running
+    session stays."""
     old = client.get("/api/v1/session").json()
     uploaded = make_config(*(config_values(path) for path in service_configs))
 
     response = client.post("/api/v1/session", json={role: uploaded})
 
     assert response.status_code == 422
-    assert response.json()["detail"]
+    assert named_in_detail in response.json()["detail"]
     assert client.get("/api/v1/session").json() == old
 
 
@@ -482,7 +488,7 @@ def test_post_session_with_gapped_classifier_taxonomy_is_rejected(
     response = client.post("/api/v1/session", json={"classifier": uploaded})
 
     assert response.status_code == 422
-    assert response.json()["detail"]
+    assert "class index 1 has a gap" in response.json()["detail"]
     assert client.get("/api/v1/session").json() == old
 
 

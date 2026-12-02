@@ -5,12 +5,11 @@ although it is confident about their genus (or family, ...). The probabilities o
 sum to 1, so the sums per taxon of any level are compared with the same limit.
 """
 
-from collections.abc import Sequence
 from typing import NamedTuple
 
 import torch
 
-from ml_pipeline.core.types import Taxon
+from ml_pipeline.core.types import Taxon, Taxonomy
 
 
 class _Level(NamedTuple):
@@ -50,26 +49,19 @@ class TaxonomyRollup:
     under different parents stay apart.
 
     Args:
-        taxa: One taxonomy entry per class, in class order. The known ranks of an entry must be
-            contiguous; ranks above the highest and below the deepest known one may be unknown.
-
-    Raises:
-        ValueError: An entry has a gap: an unknown rank between two known ranks.
+        taxonomy: One taxonomy entry per class, in class order.
     """
 
-    # from the top level down; `common_name` is a label of a class, not a rank
-    _RANKS = ("kingdom", "phylum", "class_name", "order", "family", "genus", "species")
     # Relative float tolerance of the limit check. The rounding error of a node sum grows with the
     # number of summed classes, so a sum that equals the limit on paper must still pass.
     _CONF_LIMIT_TOLERANCE = 1e-6
 
-    def __init__(self, taxa: Sequence[Taxon]):
-        self._check_gap_free(taxa)
+    def __init__(self, taxonomy: Taxonomy):
         # Deepest first. There is no species level: the rollup is only needed when no single
         # class passes. The grouping is done once here, so applying it per image is cheap.
         self._levels = [
-            self._build_level(taxa, depth)
-            for depth in range(self._RANKS.index("genus"), -1, -1)
+            self._build_level(taxonomy.root, depth)
+            for depth in range(Taxonomy.RANKS.index("genus"), -1, -1)
         ]
 
     def apply(
@@ -98,23 +90,9 @@ class TaxonomyRollup:
                 return nodes
         return []
 
-    def _check_gap_free(self, taxa: Sequence[Taxon]) -> None:
-        """Raise ValueError for an entry with an unknown rank between two known ones: the node of
-        such a class at the missing level would be undefined."""
-        for index, taxon in enumerate(taxa):
-            names = [getattr(taxon, rank) for rank in self._RANKS]
-            known = [depth for depth, name in enumerate(names) if name is not None]
-            # empty for a rankless entry, which is valid
-            span = range(min(known, default=0), max(known, default=0))
-            missing = [self._RANKS[depth] for depth in span if names[depth] is None]
-            if missing:
-                raise ValueError(
-                    f"the taxonomy of class index {index} has a gap: {', '.join(missing)} unknown between known ranks"
-                )
-
-    def _build_level(self, taxa: Sequence[Taxon], depth: int) -> _Level:
-        """Group the classes by their rank path down to `self._RANKS[depth]`."""
-        ranks = self._RANKS[: depth + 1]
+    def _build_level(self, taxa: list[Taxon], depth: int) -> _Level:
+        """Group the classes by their rank path down to `Taxonomy.RANKS[depth]`."""
+        ranks = Taxonomy.RANKS[: depth + 1]
         nodes: dict[
             tuple[str | None, ...], int
         ] = {}  # rank path -> node index, in class order

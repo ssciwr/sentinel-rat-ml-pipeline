@@ -3,9 +3,10 @@
 Every model follows one contract:
 
 - each backend class is a `core.Detector` or `core.Classifier` built from loaded artifacts by its
-  keyword-only constructor; its `from_config` classmethod validates a config's keys, loads the
-  artifacts and calls it. `build_model` does this for a config mapping with a `type` key naming
-  the class (`read_config` reads such a mapping from a YAML file, `load_model` does both);
+  keyword-only constructor. Its `Config` class validates a config once, when it is parsed
+  (`parse_config`); its `from_config` classmethod only loads the artifacts the parsed config
+  names and calls the constructor. `build_model` does this for a parsed config (`read_config`
+  reads a config mapping from a YAML file, `load_model` reads, parses and builds);
 - `meta` (`ModelMeta`: info, confidence limit, weights, card) names the model in API responses;
 - model artifacts come from a local path or the Hugging Face Hub. ONNX uses a bundle with a
   versioned serving manifest; the other backends use their existing weights and config;
@@ -19,13 +20,15 @@ Every model follows one contract:
 There is no batching: every call processes one image. All inference runs on CPU.
 """
 
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
 import torch
 import yaml
 from PIL import Image
+from pydantic import field_validator, model_validator
 from speciesnet.classifier import SpeciesNetClassifier
 from speciesnet.detector import SpeciesNetDetector
 from speciesnet.utils import BBox
@@ -35,9 +38,16 @@ from ultralytics.utils.downloads import GITHUB_ASSETS_NAMES
 
 from ml_pipeline.core import hub
 from ml_pipeline.core.classifier import Classifier
+from ml_pipeline.core.config import (
+    ClassifierConfig,
+    DetectorConfig,
+    EmptyIfNone,
+    InfoConfig,
+    ModelConfig,
+    NonEmptyStr,
+)
 from ml_pipeline.core.detector import Detector
-from ml_pipeline.core.rollup import TaxonomyRollup
-from ml_pipeline.core.types import ModelInfo, ModelMeta, Taxon
+from ml_pipeline.core.types import ModelInfo, ModelMeta, Taxon, Taxonomy
 
 # Type checkers need the runner type without importing the native runtime at startup.
 if TYPE_CHECKING:
@@ -61,45 +71,28 @@ def build_transform(
     arguments YAML cannot express (`ToDtype`, `Compose`, `RandomApply`, `Lambda`, ...) are not
     supported.
 
+    The node's structure and names are checked when the config is parsed; only the transforms
+    themselves can check their arguments, which happens here.
+
     Args:
-        preprocessing: The node; an empty mapping or `None` (a bare YAML key) means no transform.
+        preprocessing: The parsed node; an empty mapping or `None` means no transform.
 
     Returns:
         The composed transform, or `v2.Identity()` for an empty node.
 
     Raises:
-        TypeError: The node or a transform's kwargs are not mappings, or a name is not a string.
-        ValueError: A name does not match a concrete v2 transform.
+        TypeError, ValueError: A transform rejects its arguments.
     """
-    if preprocessing is None:
-        return v2.Identity()
-    if not isinstance(preprocessing, Mapping):
-        raise TypeError(
-            f"preprocessing must be a mapping of transform names to kwargs, got {preprocessing!r}"
-        )
-
-    available = _available_transforms()
-    transforms = []
-    for name, kwargs in preprocessing.items():
-        if not isinstance(name, str):
-            raise TypeError(
-                f"transform names in preprocessing must be strings, got {name!r}"
-            )
-        transform_class = available.get(_normalise_name(name))
-        if transform_class is None:
-            raise ValueError(
-                f"unknown torchvision v2 transform in preprocessing: {name!r}"
-            )
-        if not isinstance(kwargs, Mapping):
-            raise TypeError(
-                f"kwargs of transform {name!r} must be a mapping, got {kwargs!r}"
-            )
-        transforms.append(transform_class(**kwargs))
-
-    if not transforms:
+    if not preprocessing:
         # v2.Compose([]) raises, so an empty node needs its own explicit identity
         return v2.Identity()
-    return v2.Compose(transforms)
+    available = _available_transforms()
+    return v2.Compose(
+        [
+            available[_normalise_name(name)](**kwargs)
+            for name, kwargs in preprocessing.items()
+        ]
+    )
 
 
 def _available_transforms() -> dict[str, type[v2.Transform]]:
@@ -129,38 +122,24 @@ def resolve_weights(
 
     A local `model_path` is returned untouched: it is not resolved, normalised or checked for
     existence, so backend-specific identifiers (YOLO asset names, SpeciesNet `kaggle:` ids)
-    keep their meaning. Each backend's loader reports missing files.
+    keep their meaning. Each backend's loader reports missing files. That the arguments name
+    exactly one complete source is checked by the backend's config.
 
     Args:
         model_path: Local weights (or a backend identifier).
-        hf_repo: Hugging Face Hub repository id.
-        hf_filename: File inside `hf_repo`; required with `hf_repo`.
+        hf_repo: Hugging Face Hub repository id, if there is no `model_path`.
+        hf_filename: File inside `hf_repo`.
         hf_revision: Optional branch, tag or commit of `hf_repo`.
 
     Returns:
         `model_path` unchanged, or the local path of the downloaded Hub file.
 
     Raises:
-        ValueError: Not exactly one weights source, or incomplete/stray Hub arguments.
         WeightsDownloadError: The Hub file could not be downloaded.
     """
-    if model_path is not None and hf_repo is not None:
-        raise ValueError("give either model_path or hf_repo, not both")
-    elif model_path is None and hf_repo is None:
-        raise ValueError(
-            "no weights source: give model_path or hf_repo (+ hf_filename)"
-        )
-    elif model_path is not None:
-        if hf_filename is not None or hf_revision is not None:
-            raise ValueError(
-                "hf_filename / hf_revision are only valid together with hf_repo"
-            )
+    if model_path is not None:
         return model_path
     else:
-        if hf_filename is None:
-            raise ValueError(
-                "hf_repo needs hf_filename: the file to download from the repository"
-            )
         return hub.download(hf_repo, hf_filename, hf_revision)
 
 
@@ -190,107 +169,37 @@ def _default_card(info: ModelInfo, weights: str) -> str:
     return "\n\n".join(lines) + "\n"
 
 
-def _validate_conf_limit(conf_limit: Any) -> None:
-    """Reject non-numeric confidence limits and values outside [0, 1] (including NaN)."""
-    if isinstance(conf_limit, bool) or not isinstance(conf_limit, (int, float)):
-        raise TypeError(f"conf_limit must be a number, got {conf_limit!r}")
-    if not 0.0 <= conf_limit <= 1.0:
-        raise ValueError(f"conf_limit must be in [0, 1], got {conf_limit}")
-
-
-def _validated_info(info: Any) -> ModelInfo:
-    """Validate a model's `info`; misspelled keys are errors, not silently dropped.
-
-    The check is done here rather than with `extra="forbid"` on `ModelInfo`, so the API schema
-    stays unchanged.
-    """
-    if isinstance(info, Mapping):
-        unknown = sorted(
-            set(info) - set(ModelInfo.model_fields), key=str
-        )  # YAML keys may be non-strings
-        if unknown:
-            raise ValueError(
-                f"unknown info keys {unknown}; allowed: {list(ModelInfo.model_fields)}"
-            )
-    return ModelInfo.model_validate(info)
-
-
-def _validated_label_map(label_map: Any) -> dict[str, str]:
-    """Check a `label_map` node: a mapping of non-empty label strings; `None` means no renaming."""
-    if label_map is None:
-        return {}
-    if not isinstance(label_map, Mapping):
-        raise TypeError(
-            f"label_map must be a mapping of model labels to output labels, got {label_map!r}"
-        )
-    for source, target in label_map.items():
-        if not isinstance(source, str) or not isinstance(target, str):
-            raise TypeError(
-                f"label_map entries must map strings to strings, got {source!r}: {target!r}"
-            )
-        if source == "" or target == "":
-            raise ValueError(
-                f"label_map entries must not be empty strings, got {source!r}: {target!r}"
-            )
-    return dict(label_map)
-
-
-def _validated_labels(labels: Any) -> tuple[str, ...]:
-    """Check detector labels: a non-empty sequence of unique, non-empty strings."""
-    if isinstance(labels, str) or not isinstance(labels, Sequence):
-        raise TypeError(f"labels must be a list of label strings, got {labels!r}")
-    if not all(isinstance(label, str) for label in labels):
-        raise TypeError(f"labels must be strings, got {labels!r}")
-    if len(labels) == 0:
-        raise ValueError("labels must name at least one class")
-    if any(label == "" for label in labels):
-        raise ValueError(f"labels must not be empty strings, got {labels!r}")
-    if len(set(labels)) != len(labels):
-        raise ValueError(f"labels must be unique, got {labels!r}")
-    return tuple(labels)
-
-
 def _outside_unit_interval(values: torch.Tensor) -> torch.Tensor:
     """Elementwise test for values outside [0, 1]; NaN counts as outside."""
     return ~((values >= 0) & (values <= 1))
 
 
-def _make_meta(
-    info: Any,
-    conf_limit: Any,
-    model_path: str | Path | None,
-    hf_repo: str | None,
-    hf_filename: str | None,
-    hf_revision: str | None,
-) -> ModelMeta:
-    """Validate `info` and `conf_limit` and describe the weights source, with a default card."""
-    validated_info = _validated_info(info)
-    _validate_conf_limit(conf_limit)
-    weights = _describe_weights(model_path, hf_repo, hf_filename, hf_revision)
+def _make_meta(config: "_WeightsFileConfig") -> ModelMeta:
+    """Describe a model with weights files: its info and weights source, with a default card."""
+    info = config.info.to_model_info()
+    weights = _describe_weights(
+        config.model_path, config.hf_repo, config.hf_filename, config.hf_revision
+    )
     return ModelMeta(
-        info=validated_info,
-        conf_limit=conf_limit,
+        info=info,
+        conf_limit=config.conf_limit,
         weights=weights,
-        card=_default_card(validated_info, weights),
+        card=_default_card(info, weights),
     )
 
 
-def _validated_classes(classes: Any) -> list[Taxon]:
-    """Validate a `classes` config node: a non-empty list of taxonomy entries.
+# -------------------------------------------------- configs of models with weights files
 
-    Raises:
-        TypeError: `classes` is not a list.
-        ValueError: `classes` is empty or an entry is invalid.
-    """
-    if isinstance(classes, (str, Mapping)) or not isinstance(classes, Sequence):
-        raise TypeError(f"classes must be a list of taxonomy entries, got {classes!r}")
-    if len(classes) == 0:
-        raise ValueError("classes must have one taxonomy entry per model output")
-    taxa = [Taxon.model_validate(entry) for entry in classes]
-    # Building the rollup (and discarding it) rejects taxonomy gaps before any weights are loaded
-    # or downloaded; phase 4 moves this check to config parsing.
-    TaxonomyRollup(taxa)
-    return taxa
+
+class _WeightsFileConfig(ModelConfig):
+    """The keys of the backends (YOLO, SpeciesNet) that are described by their config and load
+    weights from a path or a Hub file."""
+
+    info: InfoConfig
+    model_path: str | Path | None = None
+    hf_repo: str | None = None
+    hf_filename: str | None = None
+    hf_revision: str | None = None
 
 
 # --------------------------------------------------------------------------- YOLO
@@ -340,6 +249,81 @@ def _run_yolo(
     )[0]
 
 
+class _YoloConfig(_WeightsFileConfig):
+    """The keys both YOLO roles share: preprocessing and exactly one weights source."""
+
+    preprocessing: EmptyIfNone[dict[str, dict[str, Any]]]
+
+    @field_validator("preprocessing")
+    @classmethod
+    def _reject_unknown_transforms(
+        cls, preprocessing: dict[str, dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
+        """Names are checked here, so a typo fails before the weights are downloaded."""
+        available = _available_transforms()
+        unknown = [
+            name for name in preprocessing if _normalise_name(name) not in available
+        ]
+        if unknown:
+            raise ValueError(
+                f"unknown torchvision v2 transforms in preprocessing: {unknown}"
+            )
+        return preprocessing
+
+    @model_validator(mode="after")
+    def _require_one_weights_source(self) -> Self:
+        """Exactly one of `model_path` and `hf_repo` + `hf_filename`; no stray Hub keys."""
+        if self.model_path is not None and self.hf_repo is not None:
+            raise ValueError("give either model_path or hf_repo, not both")
+        elif self.model_path is None and self.hf_repo is None:
+            raise ValueError(
+                "no weights source: give model_path or hf_repo (+ hf_filename)"
+            )
+        elif self.hf_repo is not None and self.hf_filename is None:
+            raise ValueError(
+                "hf_repo needs hf_filename: the file to download from the repository"
+            )
+        elif self.model_path is not None and (
+            self.hf_filename is not None or self.hf_revision is not None
+        ):
+            raise ValueError(
+                "hf_filename / hf_revision are only valid together with hf_repo"
+            )
+        return self
+
+
+class YoloDetectorConfig(_YoloConfig, DetectorConfig):
+    """Config of a `YoloDetector`.
+
+    Attributes:
+        info: Name, version and description of the model.
+        preprocessing: torchvision v2 transforms, see `build_transform`; may be empty.
+        model_path: Local weights or ultralytics asset name such as `yolo26n.pt`.
+        hf_repo: Hugging Face Hub repository with the weights (instead of `model_path`).
+        hf_filename: File in `hf_repo`.
+        hf_revision: Optional revision of `hf_repo`.
+    """
+
+    type: Literal["YoloDetector"]
+
+
+class YoloClassifierConfig(_YoloConfig, ClassifierConfig):
+    """Config of a `YoloClassifier`.
+
+    Attributes:
+        info: Name, version and description of the model.
+        preprocessing: torchvision v2 transforms, see `build_transform`; may be empty.
+        classes: One taxonomy entry per model output index, in order.
+        model_path: Local weights or ultralytics asset name such as `yolo26n-cls.pt`.
+        hf_repo: Hugging Face Hub repository with the weights (instead of `model_path`).
+        hf_filename: File in `hf_repo`.
+        hf_revision: Optional revision of `hf_repo`.
+    """
+
+    type: Literal["YoloClassifier"]
+    classes: Taxonomy
+
+
 class YoloDetector(Detector):
     """Ultralytics YOLO detector. All boxes are kept and labelled with the model's class names.
 
@@ -356,6 +340,7 @@ class YoloDetector(Detector):
     """
 
     TASK = "detect"
+    Config: ClassVar[type[ModelConfig]] = YoloDetectorConfig
 
     def __init__(
         self,
@@ -373,53 +358,32 @@ class YoloDetector(Detector):
         self.transform = transform
 
     @classmethod
-    def from_config(
-        cls,
-        *,
-        info: ModelInfo | Mapping[str, Any],
-        preprocessing: Mapping[str, Mapping[str, Any]] | None,
-        conf_limit: float,
-        model_path: str | Path | None = None,
-        hf_repo: str | None = None,
-        hf_filename: str | None = None,
-        hf_revision: str | None = None,
-        label_map: Mapping[str, str] | None = None,
-    ) -> Self:
-        """Build the detector from config keys, loading its weights.
-
-        `model_path` may be an ultralytics asset name such as `yolo26n.pt` (see `_load_yolo`).
+    def from_config(cls, config: YoloDetectorConfig) -> Self:
+        """Build the detector from its parsed config, loading its weights.
 
         Args:
-            info: Name, version and description of the model (a `ModelInfo` or its mapping).
-            preprocessing: torchvision v2 transforms, see `build_transform`; may be empty.
-            conf_limit: Minimum confidence in [0, 1] of returned boxes.
-            model_path: Local weights or ultralytics asset name.
-            hf_repo: Hugging Face Hub repository with the weights (instead of `model_path`).
-            hf_filename: File in `hf_repo`.
-            hf_revision: Optional revision of `hf_repo`.
-            label_map: Optional renaming of the model's class names.
+            config: The parsed config; `model_path` may be an ultralytics asset name (see
+                `_load_yolo`).
 
         Returns:
             The detector.
 
         Raises:
-            TypeError: An argument has the wrong type.
-            ValueError: An argument is invalid, the weights are for another task, or `label_map`
-                has keys that are no class names of the model.
+            TypeError, ValueError: A transform rejects its arguments, the weights are for
+                another task, or `label_map` has keys that are no class names of the model.
             FileNotFoundError: The weights do not exist and are no ultralytics asset name.
+            WeightsDownloadError: The weights could not be downloaded from the Hub.
         """
-        validated_label_map = _validated_label_map(label_map)
-        meta = _make_meta(
-            info, conf_limit, model_path, hf_repo, hf_filename, hf_revision
+        # Build the transform before resolving weights: bad arguments fail before a download.
+        transform = build_transform(config.preprocessing)
+        weights = resolve_weights(
+            config.model_path, config.hf_repo, config.hf_filename, config.hf_revision
         )
-        # Build the transform before resolving weights: a config typo fails before a download.
-        transform = build_transform(preprocessing)
-        weights = resolve_weights(model_path, hf_repo, hf_filename, hf_revision)
         return cls(
-            meta=meta,
+            meta=_make_meta(config),
             model=_load_yolo(weights, cls.TASK, cls),
             transform=transform,
-            label_map=validated_label_map,
+            label_map=config.label_map,
         )
 
     def _raw_boxes(
@@ -445,10 +409,11 @@ class YoloClassifier(Classifier):
         classes: One taxon per model output index, in order.
 
     Raises:
-        ValueError: See `Classifier`, or the number of classes differs from the model's.
+        ValueError: The number of classes differs from the model's.
     """
 
     TASK = "classify"
+    Config: ClassVar[type[ModelConfig]] = YoloClassifierConfig
 
     def __init__(
         self,
@@ -456,7 +421,7 @@ class YoloClassifier(Classifier):
         meta: ModelMeta,
         model: YOLO,
         transform: v2.Transform,
-        classes: Sequence[Taxon],
+        classes: Taxonomy,
     ):
         super().__init__(meta=meta, classes=classes)
         if len(self.classes) != len(model.names):
@@ -467,53 +432,30 @@ class YoloClassifier(Classifier):
         self.transform = transform
 
     @classmethod
-    def from_config(
-        cls,
-        *,
-        info: ModelInfo | Mapping[str, Any],
-        preprocessing: Mapping[str, Mapping[str, Any]] | None,
-        conf_limit: float,
-        classes: Sequence[Mapping[str, Any]],
-        model_path: str | Path | None = None,
-        hf_repo: str | None = None,
-        hf_filename: str | None = None,
-        hf_revision: str | None = None,
-    ) -> Self:
-        """Build the classifier from config keys, loading its weights.
-
-        `model_path` may be an ultralytics asset name such as `yolo26n-cls.pt`.
+    def from_config(cls, config: YoloClassifierConfig) -> Self:
+        """Build the classifier from its parsed config, loading its weights.
 
         Args:
-            info: Name, version and description of the model (a `ModelInfo` or its mapping).
-            preprocessing: torchvision v2 transforms, see `build_transform`; may be empty.
-            conf_limit: Minimum confidence in [0, 1] of returned classifications.
-            classes: One taxonomy mapping (fields of `Taxon`) per model output index, in order.
-            model_path: Local weights or ultralytics asset name.
-            hf_repo: Hugging Face Hub repository with the weights (instead of `model_path`).
-            hf_filename: File in `hf_repo`.
-            hf_revision: Optional revision of `hf_repo`.
+            config: The parsed config; `model_path` may be an ultralytics asset name.
 
         Returns:
             The classifier.
 
         Raises:
-            TypeError: `classes` is not a list, or another argument has the wrong type.
-            ValueError: An argument is invalid, `classes` has an invalid entry or a taxonomy
-                gap, the weights are for another task, or the number of classes differs from the
-                model's.
+            TypeError, ValueError: A transform rejects its arguments, the weights are for
+                another task, or the number of classes differs from the model's.
             FileNotFoundError: The weights do not exist and are no ultralytics asset name.
+            WeightsDownloadError: The weights could not be downloaded from the Hub.
         """
-        validated_classes = _validated_classes(classes)
-        meta = _make_meta(
-            info, conf_limit, model_path, hf_repo, hf_filename, hf_revision
+        transform = build_transform(config.preprocessing)
+        weights = resolve_weights(
+            config.model_path, config.hf_repo, config.hf_filename, config.hf_revision
         )
-        transform = build_transform(preprocessing)
-        weights = resolve_weights(model_path, hf_repo, hf_filename, hf_revision)
         return cls(
-            meta=meta,
+            meta=_make_meta(config),
             model=_load_yolo(weights, cls.TASK, cls),
             transform=transform,
-            classes=validated_classes,
+            classes=config.classes,
         )
 
     def _probabilities(self, image: Image.Image) -> torch.Tensor:
@@ -536,22 +478,21 @@ def _onnx_types() -> tuple[type["OnnxBundle"], type["OnnxRunner"]]:
 
 
 def _load_onnx_bundle(
-    role: Literal["classifier", "detector"],
-    conf_limit: Any,
-    bundle_path: str | Path | None,
-    hf_repo: str | None,
-    hf_revision: str | None,
+    role: Literal["classifier", "detector"], config: "_OnnxConfig"
 ) -> tuple[ModelMeta, "OnnxBundle"]:
-    """Validate `conf_limit`, resolve the bundle and take the model's metadata from it."""
-    _validate_conf_limit(conf_limit)
+    """Load the configured bundle and take the model's metadata from it."""
     OnnxBundle, _ = _onnx_types()
     bundle = OnnxBundle.load(
-        role, bundle_path=bundle_path, hf_repo=hf_repo, hf_revision=hf_revision
+        role,
+        bundle_path=config.bundle_path,
+        hf_repo=config.hf_repo,
+        hf_revision=config.hf_revision,
     )
-    # The serving manifest owns the model's identity, weights location and card.
+    # The serving manifest owns the model's identity, weights location and card. Its info type
+    # is stricter than the API's, so the values are copied into a plain `ModelInfo`.
     meta = ModelMeta(
-        info=_validated_info(bundle.manifest.info.model_dump()),
-        conf_limit=conf_limit,
+        info=ModelInfo(**bundle.manifest.info.model_dump()),
+        conf_limit=config.conf_limit,
         weights=bundle.weights,
         card=bundle.card,
     )
@@ -562,6 +503,60 @@ def _build_onnx_runner(bundle: "OnnxBundle") -> "OnnxRunner":
     """Prepare the CPU session and validate the graph against its manifest."""
     _, OnnxRunner = _onnx_types()
     return OnnxRunner(Path(bundle.graph_path), bundle.manifest)
+
+
+class _OnnxConfig(ModelConfig):
+    """The keys both ONNX roles share: exactly one bundle source. Everything else about the model
+    is in the bundle's manifest. It lives here, not with the bundle, so that parsing a config
+    does not import ONNX Runtime."""
+
+    bundle_path: str | Path | None = None
+    hf_repo: NonEmptyStr | None = None
+    hf_revision: str | None = None
+
+    @model_validator(mode="after")
+    def _require_one_bundle_source(self) -> Self:
+        """A local bundle, or a Hub repository pinned to a full immutable commit."""
+        if self.bundle_path is not None and (
+            self.hf_repo is not None or self.hf_revision is not None
+        ):
+            raise ValueError(
+                "give either bundle_path or hf_repo and hf_revision, not both"
+            )
+        elif self.bundle_path is None and self.hf_repo is None:
+            raise ValueError("give bundle_path or hf_repo and hf_revision")
+        elif self.hf_repo is not None and (
+            self.hf_revision is None
+            or re.fullmatch(r"[0-9a-fA-F]{40}", self.hf_revision) is None
+        ):
+            raise ValueError(
+                "hf_revision must be a full 40-character Hugging Face commit hash"
+            )
+        return self
+
+
+class OnnxDetectorConfig(_OnnxConfig, DetectorConfig):
+    """Config of an `OnnxDetector`.
+
+    Attributes:
+        bundle_path: Local directory containing the model bundle.
+        hf_repo: Hugging Face repository containing the bundle, instead of `bundle_path`.
+        hf_revision: Full commit hash when using `hf_repo`.
+    """
+
+    type: Literal["OnnxDetector"]
+
+
+class OnnxClassifierConfig(_OnnxConfig, ClassifierConfig):
+    """Config of an `OnnxClassifier`.
+
+    Attributes:
+        bundle_path: Local directory containing the model bundle.
+        hf_repo: Hugging Face repository containing the bundle, instead of `bundle_path`.
+        hf_revision: Full commit hash when using `hf_repo`.
+    """
+
+    type: Literal["OnnxClassifier"]
 
 
 class OnnxClassifier(Classifier):
@@ -576,42 +571,33 @@ class OnnxClassifier(Classifier):
         classes: The manifest's taxa in output order.
     """
 
-    def __init__(
-        self, *, meta: ModelMeta, runner: "OnnxRunner", classes: Sequence[Taxon]
-    ):
+    Config: ClassVar[type[ModelConfig]] = OnnxClassifierConfig
+
+    def __init__(self, *, meta: ModelMeta, runner: "OnnxRunner", classes: Taxonomy):
         super().__init__(meta=meta, classes=classes)
         self.runner = runner
 
     @classmethod
-    def from_config(
-        cls,
-        *,
-        conf_limit: float,
-        bundle_path: str | Path | None = None,
-        hf_repo: str | None = None,
-        hf_revision: str | None = None,
-    ) -> Self:
-        """Build the classifier from a local or Hub bundle.
+    def from_config(cls, config: OnnxClassifierConfig) -> Self:
+        """Build the classifier from its parsed config, loading the bundle.
 
         Args:
-            conf_limit: Minimum score for returned classifications.
-            bundle_path: Local directory containing the model bundle.
-            hf_repo: Hugging Face repository containing the bundle, instead of bundle_path.
-            hf_revision: Full commit hash when using hf_repo.
+            config: The parsed config.
 
         Returns:
             The classifier.
 
         Raises:
-            TypeError: An argument has the wrong type.
-            ValueError: An argument or the bundle is invalid, or the bundle is no classifier.
+            ValueError: The bundle is invalid or no classifier.
             FileNotFoundError: A local bundle file is missing.
+            WeightsDownloadError: A bundle file could not be downloaded from the Hub.
         """
-        meta, bundle = _load_onnx_bundle(
-            "classifier", conf_limit, bundle_path, hf_repo, hf_revision
+        meta, bundle = _load_onnx_bundle("classifier", config)
+        return cls(
+            meta=meta,
+            runner=_build_onnx_runner(bundle),
+            classes=bundle.manifest.classes,
         )
-        classes = _validated_classes(bundle.manifest.classes)
-        return cls(meta=meta, runner=_build_onnx_runner(bundle), classes=classes)
 
     def _probabilities(self, image: Image.Image) -> torch.Tensor:
         """Check the graph's already-normalized output and return it."""
@@ -639,6 +625,8 @@ class OnnxDetector(Detector):
         label_map: Renaming of the labels, see `Detector`.
     """
 
+    Config: ClassVar[type[ModelConfig]] = OnnxDetectorConfig
+
     def __init__(
         self,
         *,
@@ -651,42 +639,27 @@ class OnnxDetector(Detector):
         self.runner = runner
 
     @classmethod
-    def from_config(
-        cls,
-        *,
-        conf_limit: float,
-        bundle_path: str | Path | None = None,
-        hf_repo: str | None = None,
-        hf_revision: str | None = None,
-        label_map: Mapping[str, str] | None = None,
-    ) -> Self:
-        """Build the detector from a local or Hub bundle.
+    def from_config(cls, config: OnnxDetectorConfig) -> Self:
+        """Build the detector from its parsed config, loading the bundle.
 
         Args:
-            conf_limit: Minimum score for returned detections.
-            bundle_path: Local directory containing the model bundle.
-            hf_repo: Hugging Face repository containing the bundle, instead of bundle_path.
-            hf_revision: Full commit hash when using hf_repo.
-            label_map: Optional mapping from graph labels to detection labels.
+            config: The parsed config.
 
         Returns:
             The detector.
 
         Raises:
-            TypeError: An argument has the wrong type.
-            ValueError: An argument or the bundle is invalid, or the bundle is no detector.
+            ValueError: The bundle is invalid or no detector, or `label_map` has keys that are
+                no labels of the bundle.
             FileNotFoundError: A local bundle file is missing.
+            WeightsDownloadError: A bundle file could not be downloaded from the Hub.
         """
-        validated_label_map = _validated_label_map(label_map)
-        meta, bundle = _load_onnx_bundle(
-            "detector", conf_limit, bundle_path, hf_repo, hf_revision
-        )
-        labels = _validated_labels(bundle.manifest.classes)
+        meta, bundle = _load_onnx_bundle("detector", config)
         return cls(
             meta=meta,
             runner=_build_onnx_runner(bundle),
-            labels=labels,
-            label_map=validated_label_map,
+            labels=bundle.manifest.classes,
+            label_map=config.label_map,
         )
 
     def _raw_boxes(
@@ -730,29 +703,6 @@ class OnnxDetector(Detector):
 SDK_FILEPATH_PLACEHOLDER = "<in-memory image>"
 
 
-def _check_speciesnet_args(hf_repo: str | None, preprocessing: Any) -> None:
-    """Reject arguments the SpeciesNet SDK models cannot use, before anything is loaded.
-
-    Raises:
-        NotImplementedError: `hf_repo` was given (it fetches one file; a SpeciesNet model is a folder).
-        TypeError: `preprocessing` is not a mapping.
-        ValueError: `preprocessing` is not empty (the SDK preprocesses images itself).
-    """
-    if hf_repo is not None:
-        raise NotImplementedError(
-            "hf_repo + hf_filename fetch a single file, but a SpeciesNet model is a folder; use "
-            "model_path with a local model folder, a kaggle: id or an hf: id instead"
-        )
-    if preprocessing is not None and not isinstance(preprocessing, Mapping):
-        raise TypeError(
-            f"preprocessing must be a mapping of transform names to kwargs, got {preprocessing!r}"
-        )
-    if preprocessing is not None and len(preprocessing) != 0:
-        raise ValueError(
-            "SpeciesNet preprocesses images itself; its preprocessing node must be empty"
-        )
-
-
 def _construct_sdk(sdk_class: type, weights: str | Path, **kwargs) -> Any:
     """Construct an SDK component for a model folder or id.
 
@@ -770,12 +720,94 @@ def _construct_sdk(sdk_class: type, weights: str | Path, **kwargs) -> Any:
         ) from error
 
 
+class _SpeciesnetConfig(_WeightsFileConfig):
+    """The keys both SpeciesNet roles share. The SDK preprocesses images itself and loads a model
+    folder, so `preprocessing` must be empty and single-file Hub weights are refused."""
+
+    preprocessing: EmptyIfNone[dict[str, Any]]
+    model_path: str | Path
+
+    @field_validator("preprocessing")
+    @classmethod
+    def _require_empty(cls, preprocessing: dict[str, Any]) -> dict[str, Any]:
+        """The key is required like for YOLO, but must not name transforms."""
+        if preprocessing:
+            raise ValueError(
+                "SpeciesNet preprocesses images itself; its preprocessing node must be empty"
+            )
+        return preprocessing
+
+    @model_validator(mode="after")
+    def _refuse_hub_file(self) -> Self:
+        """The Hub keys are declared only to explain why they cannot be used, which an
+        "unknown key" error would not."""
+        if self.hf_repo is not None:
+            raise ValueError(
+                "hf_repo + hf_filename fetch a single file, but a SpeciesNet model is a folder; "
+                "use model_path with a local model folder, a kaggle: id or an hf: id instead"
+            )
+        elif self.hf_filename is not None or self.hf_revision is not None:
+            raise ValueError(
+                "hf_filename / hf_revision are only valid together with hf_repo"
+            )
+        return self
+
+
+class SpeciesnetDetectorConfig(_SpeciesnetConfig, DetectorConfig):
+    """Config of a `SpeciesnetDetector`.
+
+    Attributes:
+        info: Name, version and description of the model.
+        preprocessing: Must be empty (`{}` or `None`).
+        model_path: Local SpeciesNet model folder (with `info.json`), a `kaggle:` id or an
+            `hf:` id; the SDK downloads and caches remote models. Defaults to v4.0.3b.
+        hf_repo: Not supported; use an `hf:` id as `model_path` instead.
+        hf_filename: Not supported, like `hf_repo`.
+        hf_revision: Not supported, like `hf_repo`.
+    """
+
+    DEFAULT_MODEL_PATH: ClassVar[str] = "kaggle:google/speciesnet/pyTorch/v4.0.3b/1"
+    MIN_CONF_LIMIT: ClassVar[float] = 0.01  # the SDK's fixed DETECTION_THRESHOLD
+
+    type: Literal["SpeciesnetDetector"]
+    model_path: str | Path = DEFAULT_MODEL_PATH
+
+    @field_validator("conf_limit")
+    @classmethod
+    def _require_sdk_floor(cls, conf_limit: float) -> float:
+        """A lower limit would silently have no effect."""
+        if conf_limit < cls.MIN_CONF_LIMIT:
+            raise ValueError(
+                f"SpeciesNet drops boxes below {cls.MIN_CONF_LIMIT}; conf_limit must be >= that"
+            )
+        return conf_limit
+
+
+class SpeciesnetClassifierConfig(_SpeciesnetConfig, ClassifierConfig):
+    """Config of a `SpeciesnetClassifier`.
+
+    Attributes:
+        info: Name, version and description of the model.
+        preprocessing: Must be empty (`{}` or `None`).
+        model_path: Local SpeciesNet model folder (with `info.json`), a `kaggle:` id or an
+            `hf:` id; the SDK downloads and caches remote models. Defaults to v4.0.3a.
+        hf_repo: Not supported; use an `hf:` id as `model_path` instead.
+        hf_filename: Not supported, like `hf_repo`.
+        hf_revision: Not supported, like `hf_repo`.
+    """
+
+    DEFAULT_MODEL_PATH: ClassVar[str] = "kaggle:google/speciesnet/pyTorch/v4.0.3a/1"
+
+    type: Literal["SpeciesnetClassifier"]
+    model_path: str | Path = DEFAULT_MODEL_PATH
+
+
 class SpeciesnetDetector(Detector):
     """SpeciesNet's detector component (MegaDetector), returning all boxes with their SDK label.
 
     Labels are `animal`, `human` and `vehicle`. SpeciesNet preprocesses images itself
     (letterbox to 1280). The SDK drops boxes below 0.01, so `conf_limit` must be >= 0.01 (checked
-    by `from_config`).
+    by `SpeciesnetDetectorConfig`).
 
     Kaggle models are downloaded and cached by the SDK (`kagglehub`). If the model's `info.json`
     lists the detector weights as a URL (as v4.0.3b does: MegaDetector v5a on GitHub), the SDK
@@ -788,9 +820,8 @@ class SpeciesnetDetector(Detector):
         label_map: Renaming of the labels, see `Detector`; keys must be in `LABELS`.
     """
 
-    DEFAULT_MODEL_PATH = "kaggle:google/speciesnet/pyTorch/v4.0.3b/1"
     LABELS = ("animal", "human", "vehicle")  # speciesnet.constants.Detection
-    MIN_CONF_LIMIT = 0.01  # the SDK's fixed DETECTION_THRESHOLD
+    Config: ClassVar[type[ModelConfig]] = SpeciesnetDetectorConfig
 
     def __init__(
         self, *, meta: ModelMeta, sdk: SpeciesNetDetector, label_map: Mapping[str, str]
@@ -799,61 +830,26 @@ class SpeciesnetDetector(Detector):
         self.sdk = sdk
 
     @classmethod
-    def from_config(
-        cls,
-        *,
-        info: ModelInfo | Mapping[str, Any],
-        preprocessing: Mapping[str, Mapping[str, Any]] | None,
-        conf_limit: float,
-        model_path: str | Path = DEFAULT_MODEL_PATH,
-        hf_repo: str | None = None,
-        hf_filename: str | None = None,
-        hf_revision: str | None = None,
-        label_map: Mapping[str, str] | None = None,
-    ) -> Self:
-        """Build the detector from config keys, loading the SDK model on the CPU.
+    def from_config(cls, config: SpeciesnetDetectorConfig) -> Self:
+        """Build the detector from its parsed config, loading the SDK model on the CPU.
 
         Args:
-            info: Name, version and description of the model (a `ModelInfo` or its mapping).
-            preprocessing: Must be empty (`{}` or `None`).
-            conf_limit: Minimum box score, in [0.01, 1].
-            model_path: Local SpeciesNet model folder (with `info.json`), a `kaggle:` id or an
-                `hf:` id; the SDK downloads and caches remote models. Defaults to v4.0.3b.
-            hf_repo: Not supported: it fetches one file, but a SpeciesNet model is a folder (use
-                an `hf:` id as `model_path` instead).
-            hf_filename: Only valid with `hf_repo`.
-            hf_revision: Only valid with `hf_repo`.
-            label_map: Optional renaming of `LABELS`.
+            config: The parsed config.
 
         Returns:
             The detector.
 
         Raises:
-            NotImplementedError: `hf_repo` was given.
-            TypeError: `preprocessing` is not a mapping, or `conf_limit` is not a number.
-            ValueError: Non-empty preprocessing, `conf_limit` < 0.01, an invalid `label_map`, or
-                a model folder whose info.json lacks an entry.
+            ValueError: A model folder whose info.json lacks an entry, or `label_map` has keys
+                that are not in `LABELS`.
         """
-        _check_speciesnet_args(hf_repo, preprocessing)
-        _validate_conf_limit(
-            conf_limit
-        )  # type check first, so the comparison below is safe
-        if conf_limit < cls.MIN_CONF_LIMIT:
-            raise ValueError(
-                f"SpeciesNet drops boxes below {cls.MIN_CONF_LIMIT}; conf_limit must be >= that"
-            )
-        validated_label_map = _validated_label_map(label_map)
-        meta = _make_meta(
-            info, conf_limit, model_path, hf_repo, hf_filename, hf_revision
-        )
-        weights = resolve_weights(model_path, hf_repo, hf_filename, hf_revision)
-        sdk = _construct_sdk(SpeciesNetDetector, weights)
+        sdk = _construct_sdk(SpeciesNetDetector, config.model_path)
         # The SDK picks cuda/mps/cpu itself and has no device argument; `predict` reads these
         # instance attributes, so setting them is how inference is kept on the CPU. (On a GPU
         # host the checkpoint is briefly loaded onto the GPU before this move.)
         sdk.device = DEVICE
         sdk.model.to(DEVICE)
-        return cls(meta=meta, sdk=sdk, label_map=validated_label_map)
+        return cls(meta=_make_meta(config), sdk=sdk, label_map=config.label_map)
 
     def _raw_boxes(
         self, image: Image.Image
@@ -897,15 +893,16 @@ class SpeciesnetClassifier(Classifier):
             taxonomy gap, or the label lines are not unique.
     """
 
-    DEFAULT_MODEL_PATH = "kaggle:google/speciesnet/pyTorch/v4.0.3a/1"
     CROP_MODEL_TYPE = "always_crop"  # the SDK's model type of crop classifiers
+    Config: ClassVar[type[ModelConfig]] = SpeciesnetClassifierConfig
 
     def __init__(self, *, meta: ModelMeta, sdk: SpeciesNetClassifier):
         model_type = sdk.model_info.type_
         if model_type != self.CROP_MODEL_TYPE:
             raise ValueError(
                 f"{meta.weights} is a '{model_type}' SpeciesNet model; classifying crops needs an "
-                f"'{self.CROP_MODEL_TYPE}' model such as {self.DEFAULT_MODEL_PATH}"
+                f"'{self.CROP_MODEL_TYPE}' model such as "
+                f"{SpeciesnetClassifierConfig.DEFAULT_MODEL_PATH}"
             )
         # by index, not dict order: label line i belongs to model output i
         label_lines = [sdk.labels[index] for index in range(len(sdk.labels))]
@@ -917,51 +914,27 @@ class SpeciesnetClassifier(Classifier):
                 f"the label lines of SpeciesNet model {meta.weights} are not unique"
             )
         super().__init__(
-            meta=meta, classes=[_taxon_from_label(line) for line in label_lines]
+            meta=meta,
+            classes=Taxonomy([_taxon_from_label(line) for line in label_lines]),
         )
         self.sdk = sdk
 
     @classmethod
-    def from_config(
-        cls,
-        *,
-        info: ModelInfo | Mapping[str, Any],
-        preprocessing: Mapping[str, Mapping[str, Any]] | None,
-        conf_limit: float,
-        model_path: str | Path = DEFAULT_MODEL_PATH,
-        hf_repo: str | None = None,
-        hf_filename: str | None = None,
-        hf_revision: str | None = None,
-    ) -> Self:
-        """Build the classifier from config keys, loading the SDK model on the CPU.
+    def from_config(cls, config: SpeciesnetClassifierConfig) -> Self:
+        """Build the classifier from its parsed config, loading the SDK model on the CPU.
 
         Args:
-            info: Name, version and description of the model (a `ModelInfo` or its mapping).
-            preprocessing: Must be empty (`{}` or `None`).
-            conf_limit: Minimum confidence of a classification, in [0, 1].
-            model_path: Local SpeciesNet model folder (with `info.json`), a `kaggle:` id or an
-                `hf:` id; the SDK downloads and caches remote models. Defaults to v4.0.3a.
-            hf_repo: Not supported: it fetches one file, but a SpeciesNet model is a folder (use
-                an `hf:` id as `model_path` instead).
-            hf_filename: Only valid with `hf_repo`.
-            hf_revision: Only valid with `hf_repo`.
+            config: The parsed config.
 
         Returns:
             The classifier.
 
         Raises:
-            NotImplementedError: `hf_repo` was given.
-            TypeError: `preprocessing` is not a mapping, or `conf_limit` is not a number.
-            ValueError: Non-empty preprocessing, `conf_limit` outside [0, 1], a model folder
-                whose info.json lacks an entry, or an invalid model (see the class).
+            ValueError: A model folder whose info.json lacks an entry, or an invalid model (see
+                the class).
         """
-        _check_speciesnet_args(hf_repo, preprocessing)
-        meta = _make_meta(
-            info, conf_limit, model_path, hf_repo, hf_filename, hf_revision
-        )
-        weights = resolve_weights(model_path, hf_repo, hf_filename, hf_revision)
-        sdk = _construct_sdk(SpeciesNetClassifier, weights, device=DEVICE)
-        return cls(meta=meta, sdk=sdk)
+        sdk = _construct_sdk(SpeciesNetClassifier, config.model_path, device=DEVICE)
+        return cls(meta=_make_meta(config), sdk=sdk)
 
     def _probabilities(self, image: Image.Image) -> torch.Tensor:
         """Classify the whole crop and return the probabilities in label order."""
@@ -1028,25 +1001,40 @@ def read_config(path: str | Path) -> dict[str, Any]:
     return dict(config)
 
 
-def build_model(config: Mapping[str, Any]) -> Detector | Classifier:
-    """Build a model from a config mapping.
-
-    The required `type` key names the model class; all other keys are its constructor arguments,
-    so missing required keys and unknown keys raise. `config` itself is not changed.
+def parse_config(values: Mapping[str, Any]) -> ModelConfig:
+    """Validate a model config, without loading anything.
 
     Args:
-        config: The config, e.g. from `read_config` or uploaded by a client.
+        values: The config mapping, e.g. from `read_config` or uploaded by a client. Its
+            required `type` key names the model class. It is not changed.
+
+    Returns:
+        The config, an instance of that class' `Config`.
+
+    Raises:
+        TypeError: `values` is not a mapping.
+        ValueError: `type` is missing or names no model class.
+        pydantic.ValidationError: A key is missing, unknown or has an invalid value.
+    """
+    return model_class_of(values).Config.model_validate(values)
+
+
+def build_model(config: ModelConfig) -> Detector | Classifier:
+    """Build the model a parsed config describes, loading its artifacts.
+
+    Args:
+        config: The config, from `parse_config`.
 
     Returns:
         The model.
 
     Raises:
-        TypeError: `config` is not a mapping, or it has missing/unknown keys.
-        ValueError: `type` is missing or names no model class, or an argument is invalid.
+        TypeError, ValueError: The loaded artifacts do not fit the config (see the class'
+            `from_config`).
+        OSError, ImportError, RuntimeError: The weights cannot be loaded.
+        WeightsDownloadError: Weights could not be downloaded from the Hugging Face Hub.
     """
-    model_class = model_class_of(config)
-    kwargs = {key: value for key, value in config.items() if key != "type"}
-    return model_class.from_config(**kwargs)
+    return model_class_of({"type": config.type}).from_config(config)
 
 
 def model_class_of(
@@ -1090,9 +1078,15 @@ def model_class_of(
 
 
 def load_model(path: str | Path) -> Detector | Classifier:
-    """Build a model from a YAML config file (`build_model(read_config(path))`).
+    """Build a model from a YAML config file.
+
+    Args:
+        path: The YAML config file.
+
+    Returns:
+        The model.
 
     Raises:
-        See `read_config` and `build_model`.
+        See `read_config`, `parse_config` and `build_model`.
     """
-    return build_model(read_config(path))
+    return build_model(parse_config(read_config(path)))

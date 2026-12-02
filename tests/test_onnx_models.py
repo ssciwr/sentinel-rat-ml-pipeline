@@ -10,10 +10,16 @@ from fastapi.testclient import TestClient
 from huggingface_hub import constants as hub_constants
 from onnx import TensorProto, helper
 from PIL import Image
+from pydantic import ValidationError
 
 from ml_pipeline.config import Settings
 from ml_pipeline.main import create_app
-from ml_pipeline.models.model import build_model, load_model, model_class_of
+from ml_pipeline.models.model import (
+    build_model,
+    load_model,
+    model_class_of,
+    parse_config,
+)
 from ml_pipeline.session.session import ConfigSource, build_session
 
 
@@ -188,8 +194,8 @@ def test_onnx_classifier_can_be_built_repeatedly(
     """Repeated model construction produces the same predictions."""
     deployment = _deployment(classifier_bundle, "classifier")
 
-    first, _ = build_model(deployment).predict(striped_image)
-    second, _ = build_model(deployment).predict(striped_image)
+    first, _ = build_model(parse_config(deployment)).predict(striped_image)
+    second, _ = build_model(parse_config(deployment)).predict(striped_image)
 
     assert first.tolist() == pytest.approx(second.tolist())
 
@@ -212,7 +218,7 @@ def test_onnx_detector_returns_ranked_labeled_boxes_without_padding(
     config = _deployment(detector_bundle, "detector", conf_limit) | {
         "label_map": {"rodent": "animal", "person": "human"}
     }
-    scores, detections = build_model(config).predict(striped_image)
+    scores, detections = build_model(parse_config(config)).predict(striped_image)
 
     assert scores.tolist() == expected_scores
     assert [detection.detected_class for detection in detections] == expected_labels
@@ -241,12 +247,14 @@ def test_onnx_classifier_loads_manifest_graph_and_card_from_pinned_hub_snapshot(
     monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)
 
     model = build_model(
-        {
-            "type": "OnnxClassifier",
-            "hf_repo": "test-owner/test-classifier",
-            "hf_revision": revision,
-            "conf_limit": 0.5,
-        }
+        parse_config(
+            {
+                "type": "OnnxClassifier",
+                "hf_repo": "test-owner/test-classifier",
+                "hf_revision": revision,
+                "conf_limit": 0.5,
+            }
+        )
     )
 
     assert model.meta.info.name == "tiny-classifier"
@@ -281,7 +289,7 @@ def test_onnx_model_rejects_incompatible_manifest_during_build(
     """Unsafe or inconsistent model recipes fail before a session can serve them."""
     _edit_manifest(classifier_bundle, **update)
     with pytest.raises((TypeError, ValueError), match=f"(?i)(?:{message})"):
-        build_model(_deployment(classifier_bundle, "classifier"))
+        build_model(parse_config(_deployment(classifier_bundle, "classifier")))
 
 
 def test_onnx_bundle_requires_the_model_card(classifier_bundle: Path) -> None:
@@ -290,7 +298,38 @@ def test_onnx_bundle_requires_the_model_card(classifier_bundle: Path) -> None:
     with pytest.raises(
         (FileNotFoundError, ValueError), match=r"(?i)(README\.md|model card)"
     ):
-        build_model(_deployment(classifier_bundle, "classifier"))
+        build_model(parse_config(_deployment(classifier_bundle, "classifier")))
+
+
+@pytest.mark.parametrize(
+    "classes",
+    [[], ["rodent", "rodent"], ["rodent", ""], ["rodent", 1], "rodent"],
+    ids=["empty", "duplicate", "blank", "non_string", "not_a_list"],
+)
+def test_onnx_detector_manifest_requires_distinct_non_empty_labels(
+    detector_bundle: Path, classes
+) -> None:
+    """Bad labels are rejected when the manifest is parsed, before the graph (here removed)
+    is looked for."""
+    _edit_manifest(detector_bundle, classes=classes)
+    (detector_bundle / "export.onnx").unlink()
+    with pytest.raises(ValidationError, match="classes"):
+        build_model(parse_config(_deployment(detector_bundle, "detector")))
+
+
+def test_onnx_classifier_manifest_rejects_a_taxonomy_gap(
+    classifier_bundle: Path,
+) -> None:
+    """A gap in the manifest taxonomy is rejected when the manifest is parsed, before the graph
+    (here removed) is looked for. It is the only error reported: the entries are not also
+    judged as detector labels."""
+    gapped = [{"genus": "Rattus"}, {"class_name": "Mammalia", "genus": "Mus"}]
+    _edit_manifest(classifier_bundle, classes=gapped)
+    (classifier_bundle / "export.onnx").unlink()
+    with pytest.raises(ValidationError) as raised:
+        build_model(parse_config(_deployment(classifier_bundle, "classifier")))
+    (error,) = raised.value.errors()
+    assert "class index 1 has a gap: order, family" in error["msg"]
 
 
 @pytest.mark.parametrize("model_type", ["TorchClassifier", "TorchDetector"])

@@ -9,8 +9,9 @@ from hypothesis import strategies as st
 from pydantic import ValidationError
 
 from ml_pipeline.api.schemas import SessionRequest
-from ml_pipeline.core.types import Classification, Taxon
+from ml_pipeline.core.types import Classification, Taxon, Taxonomy
 from ml_pipeline.session.schemas import ClassifierCard, DetectorCard, SessionInfo
+from tests.taxonomy_support import RANKS, gap_free_taxa
 
 BROWN_RAT = {
     "kingdom": "Animalia",
@@ -38,6 +39,63 @@ def test_taxon_rejects_unknown_keys():
     """A misspelled taxonomy key in a config is an error, not silently dropped."""
     with pytest.raises(ValidationError):
         Taxon(genus="Rattus", specis="norvegicus")
+
+
+def test_taxonomy_reads_config_entries():
+    """A taxonomy is built from the list of mappings a config holds, in class order."""
+    entries = [BROWN_RAT, {"common_name": "blank"}]
+    assert Taxonomy.model_validate(entries).root == [Taxon(**e) for e in entries]
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [],
+        "Rattus",
+        {"genus": "Rattus"},
+        3,
+        [{"genus": ["Rattus"]}],
+        [{"genus": "Rattus", "specis": "norvegicus"}],
+    ],
+    ids=["empty", "string", "mapping", "scalar", "non_string_name", "misspelled_key"],
+)
+def test_taxonomy_rejects_empty_and_malformed_lists(entries):
+    """A taxonomy is a non-empty list of valid taxa."""
+    with pytest.raises(ValidationError):
+        Taxonomy.model_validate(entries)
+
+
+@st.composite
+def gapped_taxonomies(draw) -> tuple[list[Taxon], Taxon, int, list[str]]:
+    """Gap-free taxonomy entries, one entry with a gap, the index to insert it at, and the
+    ranks it lacks between its highest and deepest known rank, from the top down."""
+    entries = draw(st.lists(gap_free_taxa(), min_size=1, max_size=4))
+    top = draw(st.integers(0, len(RANKS) - 3))
+    bottom = draw(st.integers(top + 2, len(RANKS) - 1))
+    missing = draw(st.sets(st.sampled_from(RANKS[top + 1 : bottom]), min_size=1))
+    gapped = Taxon(
+        **{
+            rank: f"gapped {rank}"
+            for rank in RANKS[top : bottom + 1]
+            if rank not in missing
+        }
+    )
+    index = draw(st.integers(0, len(entries)))
+    return entries, gapped, index, sorted(missing, key=RANKS.index)
+
+
+@settings(deadline=None, max_examples=100)
+@given(case=gapped_taxonomies())
+def test_only_taxonomies_with_a_gap_are_rejected(case):
+    """Gap-free entries (including rankless ones and ones lacking top or bottom ranks) are
+    accepted; adding an entry with a gap is rejected, naming its class index and the missing
+    ranks."""
+    entries, gapped, index, missing = case
+    assert Taxonomy(entries).root == entries
+
+    message = f"class index {index} has a gap: {', '.join(missing)} unknown"
+    with pytest.raises(ValidationError, match=message):
+        Taxonomy(entries[:index] + [gapped] + entries[index:])
 
 
 TAXON_FIELDS = list(BROWN_RAT)

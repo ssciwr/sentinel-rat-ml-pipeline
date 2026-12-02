@@ -1,23 +1,26 @@
 """Versioned, self-contained ONNX model bundles from disk or the Hub."""
 
-import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal, Self
 
 import yaml
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
+    Discriminator,
     Field,
     JsonValue,
     NonNegativeInt,
     PositiveInt,
+    Tag,
     model_validator,
 )
 
 from ml_pipeline.core import hub
-from ml_pipeline.core.types import ModelInfo, Taxon
+from ml_pipeline.core.config import NonEmptyStr
+from ml_pipeline.core.types import ModelInfo, Taxonomy
 
 
 class _ManifestRecord(BaseModel):
@@ -56,6 +59,23 @@ class _TransformSpec(_ManifestRecord):
     kwargs: dict[str, JsonValue] = Field(default_factory=dict)
 
 
+def _require_unique(labels: list[str]) -> list[str]:
+    """Reject repeated detector labels: class indices must name distinct classes."""
+    if len(set(labels)) != len(labels):
+        raise ValueError(f"detector labels must be unique, got {labels!r}")
+    return labels
+
+
+def _classes_kind(classes: object) -> Literal["labels", "taxonomy"]:
+    """Choose how to validate manifest classes: a list that starts with a string is meant as
+    detector labels, everything else as a taxonomy. Trying both would bury the real error of a
+    large taxonomy under one "not a string" error per entry."""
+    if isinstance(classes, list) and classes and isinstance(classes[0], str):
+        return "labels"
+    else:
+        return "taxonomy"
+
+
 class _Manifest(_ManifestRecord):
     """Version 1 of the inference contract encoded by config.yaml."""
 
@@ -66,7 +86,17 @@ class _Manifest(_ManifestRecord):
     opsets: Annotated[dict[Literal["ai.onnx"], PositiveInt], Field(min_length=1)]
     input: _TensorSpec
     output: _OutputSpec
-    classes: Annotated[list[Taxon] | list[str], Field(min_length=1)]
+    # a classifier's taxonomy or a detector's labels; the validator below matches it to the role
+    classes: Annotated[
+        Annotated[Taxonomy, Tag("taxonomy")]
+        | Annotated[
+            list[NonEmptyStr],
+            Field(min_length=1),
+            AfterValidator(_require_unique),
+            Tag("labels"),
+        ],
+        Discriminator(_classes_kind),
+    ]
     preprocessing: Annotated[list[_TransformSpec], Field(min_length=1)]
 
     @model_validator(mode="after")
@@ -98,20 +128,20 @@ class _Manifest(_ManifestRecord):
 
         output = self.output.shape
         if self.role == "classifier":
-            if not all(isinstance(entry, Taxon) for entry in self.classes):
+            if not isinstance(self.classes, Taxonomy):
                 raise ValueError(
                     "classifier classes must be taxonomy entries in output order"
                 )
             if (
                 len(output) != 2
                 or output[0] not in (1, None)
-                or output[1] != len(self.classes)
+                or output[1] != len(self.classes.root)
             ):
                 raise ValueError(
                     "classifier output shape must be [1 or null, C] for the configured class count"
                 )
         else:
-            if not all(isinstance(entry, str) for entry in self.classes):
+            if not isinstance(self.classes, list):
                 raise ValueError(
                     "detector classes must be label strings in output order"
                 )
@@ -132,24 +162,13 @@ class _BundleSource:
     def select(
         cls, local: str | Path | None, repo: str | None, revision: str | None
     ) -> Self:
-        """Require exactly one source and a full immutable revision for the Hub."""
+        """Take the local directory if given, else the Hub revision. The deployment config has
+        already checked that exactly one complete source is given."""
         if local is not None:
-            if repo is not None or revision is not None:
-                raise ValueError(
-                    "give either bundle_path or hf_repo and hf_revision, not both"
-                )
             return cls(local=Path(local), repo=None, revision=None)
-
-        if not isinstance(repo, str) or not repo:
-            raise ValueError("give bundle_path or hf_repo and hf_revision")
-        if (
-            not isinstance(revision, str)
-            or re.fullmatch(r"[0-9a-fA-F]{40}", revision) is None
-        ):
-            raise ValueError(
-                "hf_revision must be a full 40-character Hugging Face commit hash"
-            )
-        return cls(local=None, repo=repo, revision=revision.lower())
+        else:
+            # one spelling per commit, so the reported weights do not depend on the config's case
+            return cls(local=None, repo=repo, revision=revision.lower())
 
     def file(self, filename: str) -> Path:
         """Get one already validated relative filename from the selected source."""
@@ -204,13 +223,13 @@ class OnnxBundle:
             role: Model role selected by the deployment.
             bundle_path: Local directory containing the bundle.
             hf_repo: Hub repository containing the bundle, instead of bundle_path.
-            hf_revision: Full commit hash of the Hub repository.
+            hf_revision: Full commit hash of the Hub repository; required with hf_repo.
 
         Returns:
             Bundle with a validated manifest, graph path and model card text.
 
         Raises:
-            ValueError: The source, manifest, or role is invalid.
+            ValueError: The manifest or role is invalid.
             FileNotFoundError: A required local bundle file is missing.
             WeightsDownloadError: A required bundle file could not be fetched from the Hub.
         """

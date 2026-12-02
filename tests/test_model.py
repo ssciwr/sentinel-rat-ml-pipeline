@@ -25,8 +25,12 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from onnx import TensorProto, helper
 from PIL import Image, ImageOps
+from pydantic import ValidationError
 from torchvision.transforms import v2
 
+from ml_pipeline.core.classifier import Classifier
+from ml_pipeline.core.config import ClassifierConfig, DetectorConfig
+from ml_pipeline.core.detector import Detector
 from ml_pipeline.core.errors import WeightsDownloadError
 from ml_pipeline.core.types import (
     BoundingBox,
@@ -47,6 +51,7 @@ from ml_pipeline.models.model import (
     build_transform,
     load_model,
     model_class_of,
+    parse_config,
     read_config,
     resolve_weights,
 )
@@ -181,6 +186,55 @@ def _onnx_config(bundle: Path, role: str, **overrides) -> dict:
     } | overrides
 
 
+def _yolo_config(role: str, **overrides) -> dict:
+    """A YOLO config without a weights source, with optional additions and overrides."""
+    return {
+        "type": f"Yolo{role.capitalize()}",
+        "info": INFO,
+        "preprocessing": {},
+        "conf_limit": 0.25,
+    } | overrides
+
+
+def _speciesnet_config(role: str, **overrides) -> dict:
+    """A SpeciesNet config with the default model, with optional additions and overrides."""
+    return {
+        "type": f"Speciesnet{role.capitalize()}",
+        "info": INFO,
+        "preprocessing": {},
+        "conf_limit": 0.1,
+    } | overrides
+
+
+def _minimal_config(model_type: str) -> dict:
+    """A valid config of one backend with only its required keys (and one weights source)."""
+    match model_type:
+        case "YoloDetector":
+            return _yolo_config("detector", model_path="model.pt")
+        case "YoloClassifier":
+            return _yolo_config("classifier", model_path="model.pt", classes=TAXA)
+        case "OnnxDetector":
+            return _onnx_config(Path("bundle"), "detector")
+        case "OnnxClassifier":
+            return _onnx_config(Path("bundle"), "classifier")
+        case "SpeciesnetDetector":
+            return _speciesnet_config("detector")
+        case "SpeciesnetClassifier":
+            return _speciesnet_config("classifier")
+        case _:
+            raise ValueError(f"no test config for {model_type!r}")
+
+
+def _build(config: dict) -> Detector | Classifier:
+    """Build the model a config mapping describes: parse it, then load."""
+    return build_model(parse_config(config))
+
+
+def _error_fields(error: ValidationError) -> set:
+    """The field names (and nested keys) a validation error points at."""
+    return {part for detail in error.errors() for part in detail["loc"]}
+
+
 def placeholder_taxa(count: int) -> list[dict]:
     """Minimal taxonomy entries (genus + species), one per class index."""
     return [{"genus": f"Genus{i}", "species": f"species{i}"} for i in range(count)]
@@ -265,7 +319,7 @@ def test_onnx_classifier_payload_invariants(
     colour_classifier_bundle, colour_images, conf_limit
 ):
     """A complete, ordered probability vector maps to thresholded taxonomy."""
-    model = build_model(
+    model = _build(
         _onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit)
     )
     for image in colour_images:
@@ -280,7 +334,7 @@ def test_integer_conf_limit_is_accepted(
     colour_classifier_bundle, colour_images, conf_limit
 ):
     """YAML integer confidence limits at either endpoint are valid."""
-    probs, classifications = build_model(
+    probs, classifications = _build(
         _onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit)
     ).predict(colour_images[0])
     assert len(classifications) == int((probs >= conf_limit).sum())
@@ -288,7 +342,7 @@ def test_integer_conf_limit_is_accepted(
 
 def test_onnx_classifier_accepts_different_source_image_sizes(colour_classifier_bundle):
     """A fixed-shape graph serves different image sizes through its configured resize."""
-    model = build_model(_onnx_config(colour_classifier_bundle, "classifier"))
+    model = _build(_onnx_config(colour_classifier_bundle, "classifier"))
     for size in [(32, 32), (48, 40), (7, 13)]:
         probs, classifications = model.predict(Image.new("RGB", size, (10, 200, 30)))
         assert probs.shape == (len(TAXA),)
@@ -299,7 +353,7 @@ def test_onnx_classifier_accepts_different_source_image_sizes(colour_classifier_
 @given(conf_limit=st.floats(min_value=0.0, max_value=1.0, width=32))
 def test_onnx_detector_conf_limit(fixed_detector_bundle, colour_images, conf_limit):
     """Only real rows meeting the confidence limit are kept in descending order."""
-    model = build_model(
+    model = _build(
         _onnx_config(fixed_detector_bundle, "detector", conf_limit=conf_limit)
     )
     scores, detections = model.predict(colour_images[0])
@@ -322,7 +376,7 @@ def test_onnx_detector_checks_only_kept_rows(tmp_path, colour_images):
         classes=DETECTOR_LABELS,
         output=[rows],
     )
-    scores, detections = build_model(
+    scores, detections = _build(
         _onnx_config(bundle, "detector", conf_limit=0.5)
     ).predict(colour_images[0])
     assert scores.tolist() == pytest.approx([0.9])
@@ -352,7 +406,7 @@ def test_onnx_detector_number_of_rows_may_vary_between_calls(tmp_path, colour_im
         initializers=initializers,
         output_shape=[1, None, 6],
     )
-    model = build_model(_onnx_config(bundle, "detector"))
+    model = _build(_onnx_config(bundle, "detector"))
 
     _, red = model.predict(colour_images[0])
     _, blue = model.predict(colour_images[2])
@@ -372,7 +426,7 @@ def test_label_map_renames_mapped_labels_only(fixed_detector_bundle, colour_imag
         "detector",
         label_map={"animal": "rodent", "vehicle": "car"},
     )
-    _, detections = build_model(config).predict(colour_images[0])
+    _, detections = _build(config).predict(colour_images[0])
     assert [d.detected_class for d in detections] == ["human", "rodent", "car"]
 
 
@@ -382,25 +436,19 @@ def test_label_map_with_unknown_label_raises(fixed_detector_bundle):
         fixed_detector_bundle, "detector", label_map={"anmal": "rodent"}
     )
     with pytest.raises(ValueError, match="anmal"):
-        build_model(config)
+        _build(config)
 
 
 @pytest.mark.parametrize(
-    ("label_map", "error"),
-    [
-        (["animal"], TypeError),
-        ({"animal": 1}, TypeError),
-        ({1: "animal"}, TypeError),
-        ({"animal": ""}, ValueError),
-        ({"": "animal"}, ValueError),
-    ],
+    "label_map",
+    [["animal"], {"animal": 1}, {1: "animal"}, {"animal": ""}, {"": "animal"}],
 )
-def test_invalid_onnx_label_map_raises(fixed_detector_bundle, label_map, error):
+def test_invalid_onnx_label_map_raises(fixed_detector_bundle, label_map):
     """A label map accepts only non-empty strings as keys and values."""
-    with pytest.raises(error):
-        build_model(
-            _onnx_config(fixed_detector_bundle, "detector", label_map=label_map)
-        )
+    config = _onnx_config(fixed_detector_bundle, "detector", label_map=label_map)
+    with pytest.raises(ValidationError) as raised:
+        parse_config(config)
+    assert "label_map" in _error_fields(raised.value)
 
 
 @pytest.mark.parametrize(
@@ -425,7 +473,7 @@ def test_onnx_classifier_contract_violations_raise(tmp_path, colour_images, outp
         output=output,
     )
     with pytest.raises(ValueError):
-        build_model(_onnx_config(bundle, "classifier")).predict(colour_images[0])
+        _build(_onnx_config(bundle, "classifier")).predict(colour_images[0])
 
 
 def test_onnx_classifier_rolls_up_when_no_class_passes(tmp_path, colour_images):
@@ -438,7 +486,7 @@ def test_onnx_classifier_rolls_up_when_no_class_passes(tmp_path, colour_images):
         output=[[0.35, 0.35, 0.3]],
     )
 
-    probs, classifications = build_model(
+    probs, classifications = _build(
         _onnx_config(bundle, "classifier", conf_limit=0.5)
     ).predict(colour_images[0])
 
@@ -490,7 +538,7 @@ def test_onnx_detector_contract_violations_raise(tmp_path, colour_images, output
         output=output,
     )
     with pytest.raises(ValueError):
-        build_model(_onnx_config(bundle, "detector", conf_limit=0.25)).predict(
+        _build(_onnx_config(bundle, "detector", conf_limit=0.25)).predict(
             colour_images[0]
         )
 
@@ -502,8 +550,8 @@ def test_onnx_detector_contract_violations_raise(tmp_path, colour_images, output
 def onnx_models(colour_classifier_bundle, fixed_detector_bundle):
     """Build both backends to check the shared public prediction contract."""
     return [
-        build_model(_onnx_config(colour_classifier_bundle, "classifier")),
-        build_model(_onnx_config(fixed_detector_bundle, "detector")),
+        _build(_onnx_config(colour_classifier_bundle, "classifier")),
+        _build(_onnx_config(fixed_detector_bundle, "detector")),
     ]
 
 
@@ -566,35 +614,66 @@ def test_build_transform_name_matching_ignores_case_and_underscores():
     assert np.array_equal(np.asarray(flipped), np.asarray(image)[:, ::-1])
 
 
+# ------------------------------------------------------- preprocessing in a config
+
+
+@pytest.mark.parametrize("model_type", ["YoloDetector", "YoloClassifier"])
 @pytest.mark.parametrize(
     "name", ["no_such_transform", "functional", "query_size", "transform"]
 )
-def test_build_transform_rejects_unknown_and_non_transform_names(name):
-    """Only concrete v2.Transform subclasses resolve; anything else (including the abstract
-    base `Transform`) is a ValueError."""
-    with pytest.raises(ValueError):
-        build_transform({name: {}})
+def test_unknown_transform_name_fails_when_the_config_is_parsed(
+    hub_stub, model_type, name
+):
+    """A misspelled transform is reported by name before any weights are downloaded."""
+    config = _minimal_config(model_type) | {"preprocessing": {name: {}}}
+    del config["model_path"]
+    config |= {"hf_repo": "org/repo", "hf_filename": "model.pt"}
+    with pytest.raises(ValidationError, match=name):
+        parse_config(config)
+    assert hub_stub == []
 
 
-@pytest.mark.parametrize("kwargs", [16, [16, 16], "bilinear"])
-def test_build_transform_rejects_non_mapping_kwargs(kwargs):
-    """Transform kwargs must be a mapping."""
+@pytest.mark.parametrize(
+    "preprocessing",
+    [
+        ["resize"],
+        "resize",
+        3,
+        {"resize": 16},
+        {"resize": [16, 16]},
+        {"resize": "bilinear"},
+        {1: {}},
+        {None: {}},
+        {("resize",): {}},
+    ],
+)
+def test_malformed_preprocessing_fails_when_the_config_is_parsed(preprocessing):
+    """Preprocessing maps transform names (strings) to kwargs mappings."""
+    config = _minimal_config("YoloDetector") | {"preprocessing": preprocessing}
+    with pytest.raises(ValidationError) as raised:
+        parse_config(config)
+    assert "preprocessing" in _error_fields(raised.value)
+
+
+@pytest.mark.parametrize("preprocessing", [{}, None, {"resize": {"size": [8, 8]}}])
+def test_yolo_config_accepts_empty_and_known_preprocessing(preprocessing):
+    """An empty node, YAML null and known transforms are valid."""
+    parse_config(_minimal_config("YoloDetector") | {"preprocessing": preprocessing})
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"no_such_argument": 1}])
+def test_bad_transform_kwargs_fail_only_when_the_model_is_built(tmp_path, kwargs):
+    """Kwargs are checked by the transform itself: the config parses, building fails before
+    the (missing) weights are loaded."""
+    config = parse_config(
+        _yolo_config(
+            "detector",
+            model_path=tmp_path / "missing.pt",
+            preprocessing={"resize": kwargs},
+        )
+    )
     with pytest.raises(TypeError):
-        build_transform({"resize": kwargs})
-
-
-@pytest.mark.parametrize("name", [1, None, ("resize",)])
-def test_build_transform_rejects_non_string_names(name):
-    """Transform names must be strings (e.g. YAML `1: {}` is an error)."""
-    with pytest.raises(TypeError):
-        build_transform({name: {}})
-
-
-@pytest.mark.parametrize("preprocessing", [["resize"], "resize", 3])
-def test_build_transform_rejects_non_mapping_node(preprocessing):
-    """The preprocessing node itself must be a mapping (or empty)."""
-    with pytest.raises(TypeError):
-        build_transform(preprocessing)
+        build_model(config)
 
 
 # --------------------------------------------------------- configuration validation
@@ -604,7 +683,7 @@ def test_build_transform_rejects_non_mapping_node(preprocessing):
 def test_model_info_is_kept(role, colour_classifier_bundle, fixed_detector_bundle):
     """The manifest describes the model that runs in the API response."""
     bundle = colour_classifier_bundle if role == "classifier" else fixed_detector_bundle
-    assert build_model(_onnx_config(bundle, role)).meta.info == ModelInfo(**INFO)
+    assert _build(_onnx_config(bundle, role)).meta.info == ModelInfo(**INFO)
 
 
 @pytest.mark.parametrize("key", ["info", "preprocessing", "classes"])
@@ -615,7 +694,7 @@ def test_onnx_model_requires_manifest_keys(mutable_classifier_bundle, key):
     del manifest[key]
     _write_config(config, manifest)
     with pytest.raises(ValueError, match=key):
-        build_model(_onnx_config(mutable_classifier_bundle, "classifier"))
+        _build(_onnx_config(mutable_classifier_bundle, "classifier"))
 
 
 @pytest.mark.parametrize(
@@ -650,7 +729,7 @@ def test_onnx_model_rejects_malformed_metadata(mutable_classifier_bundle, key, v
     path = mutable_classifier_bundle / "config.yaml"
     _write_config(path, read_config(path) | {key: value})
     with pytest.raises((ValueError, TypeError)):
-        build_model(_onnx_config(mutable_classifier_bundle, "classifier"))
+        _build(_onnx_config(mutable_classifier_bundle, "classifier"))
 
 
 @pytest.mark.parametrize(
@@ -666,13 +745,13 @@ def test_onnx_detector_requires_valid_labels(tmp_path, classes):
         output=[DETECTOR_ROWS],
     )
     with pytest.raises((ValueError, TypeError)):
-        build_model(_onnx_config(bundle, "detector"))
+        _build(_onnx_config(bundle, "detector"))
 
 
 def test_onnx_selector_rejects_a_bundle_for_the_other_role(fixed_detector_bundle):
     """A classifier selector cannot load a detector bundle."""
     with pytest.raises(ValueError, match="(?i)role|classifier|detector"):
-        build_model(_onnx_config(fixed_detector_bundle, "classifier"))
+        _build(_onnx_config(fixed_detector_bundle, "classifier"))
 
 
 @pytest.mark.parametrize(
@@ -695,7 +774,7 @@ def test_onnx_model_rejects_preprocessing_outputs_that_do_not_match_the_input(
     path = mutable_classifier_bundle / "config.yaml"
     _write_config(path, read_config(path) | {"preprocessing": recipe})
     with pytest.raises((TypeError, ValueError), match="(?i)tensor|input|shape|dtype"):
-        build_model(_onnx_config(mutable_classifier_bundle, "classifier")).predict(
+        _build(_onnx_config(mutable_classifier_bundle, "classifier")).predict(
             colour_images[0]
         )
 
@@ -719,7 +798,7 @@ def test_onnx_rejects_an_external_tensor_sidecar(tmp_path):
     )
     assert (bundle / "tensor.data").is_file()
     with pytest.raises(ValueError, match="(?i)external"):
-        build_model(_onnx_config(bundle, "detector"))
+        _build(_onnx_config(bundle, "detector"))
 
 
 @pytest.mark.parametrize(
@@ -729,80 +808,119 @@ def test_invalid_onnx_graph_is_a_config_error(mutable_classifier_bundle, content
     """Invalid model bytes are rejected when the bundle is loaded."""
     (mutable_classifier_bundle / "model.onnx").write_bytes(content)
     with pytest.raises(ValueError):
-        build_model(_onnx_config(mutable_classifier_bundle, "classifier"))
+        _build(_onnx_config(mutable_classifier_bundle, "classifier"))
 
 
 def test_missing_local_graph_stays_a_file_not_found_error(mutable_classifier_bundle):
     """A missing local graph is a config error rather than a Hub download error."""
     (mutable_classifier_bundle / "model.onnx").unlink()
     with pytest.raises(FileNotFoundError):
-        build_model(_onnx_config(mutable_classifier_bundle, "classifier"))
+        _build(_onnx_config(mutable_classifier_bundle, "classifier"))
 
 
-def test_yolo_classifier_requires_classes(tmp_path):
-    """Classes have no default for YOLO classifiers either (checked before any weights)."""
-    with pytest.raises(TypeError):
-        YoloClassifier.from_config(
-            info=INFO,
-            model_path=tmp_path / "missing.pt",
-            preprocessing={},
-            conf_limit=0.1,
-        )
-
-
-@pytest.mark.parametrize("model_class", [YoloClassifier, YoloDetector])
-def test_neither_model_path_nor_hf_repo_raises(model_class):
-    """Without a default (only SpeciesNet has one), a weights source is required."""
-    kwargs = {"info": INFO, "preprocessing": {}, "conf_limit": 0.1}
-    if model_class is YoloClassifier:
-        kwargs["classes"] = TAXA
-    with pytest.raises(ValueError):
-        model_class.from_config(**kwargs)
-
-
+@pytest.mark.parametrize("model_type", ["YoloDetector", "YoloClassifier"])
 @pytest.mark.parametrize(
-    "options",
+    "source",
+    [
+        {"model_path": "model.pt"},
+        {"hf_repo": "org/repo", "hf_filename": "model.pt"},
+        {"hf_repo": "org/repo", "hf_filename": "model.pt", "hf_revision": "v1"},
+    ],
+    ids=["local", "hub", "hub_revision"],
+)
+def test_yolo_config_accepts_one_weights_source(hub_stub, model_type, source):
+    """A local path or a Hub file (optionally at a revision); parsing downloads nothing."""
+    config = _minimal_config(model_type)
+    del config["model_path"]
+    parse_config(config | source)
+    assert hub_stub == []
+
+
+@pytest.mark.parametrize("model_type", ["YoloDetector", "YoloClassifier"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        {},
+        {"model_path": "model.pt", "hf_repo": "org/repo", "hf_filename": "model.pt"},
+        {"hf_repo": "org/repo"},
+        {"model_path": "model.pt", "hf_filename": "other.pt"},
+        {"model_path": "model.pt", "hf_revision": "v1"},
+        {"hf_filename": "model.pt"},
+    ],
+    ids=[
+        "neither_source",
+        "two_sources",
+        "repo_without_filename",
+        "filename_without_repo",
+        "revision_without_repo",
+        "only_filename",
+    ],
+)
+def test_yolo_config_rejects_invalid_weights_sources(hub_stub, model_type, source):
+    """Conflicting and incomplete weights sources fail without contacting the Hub."""
+    config = _minimal_config(model_type)
+    del config["model_path"]
+    with pytest.raises(ValidationError, match="model_path|hf_"):
+        parse_config(config | source)
+    assert hub_stub == []
+
+
+@pytest.mark.parametrize("model_type", ["OnnxDetector", "OnnxClassifier"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        {"bundle_path": "bundle"},
+        {"hf_repo": "org/repository", "hf_revision": "a" * 40},
+        {"hf_repo": "org/repository", "hf_revision": "0123456789ABCDEF" * 2 + "0" * 8},
+    ],
+    ids=["local", "pinned_hub", "uppercase_hash"],
+)
+def test_onnx_config_accepts_one_bundle_source(hub_stub, model_type, source):
+    """A local bundle or a pinned Hub revision; parsing loads and downloads nothing."""
+    parse_config({"type": model_type, "conf_limit": 0.1} | source)
+    assert hub_stub == []
+
+
+@pytest.mark.parametrize("model_type", ["OnnxDetector", "OnnxClassifier"])
+@pytest.mark.parametrize(
+    "source",
     [
         {},
         {"hf_repo": "org/repository"},
+        {"hf_repo": "", "hf_revision": "a" * 40},
         {"hf_repo": "org/repository", "hf_revision": "main"},
-        {
-            "hf_repo": "org/repository",
-            "hf_revision": "a" * 40,
-            "bundle_path": "/tmp/unused",
-        },
-        {"hf_revision": "a" * 40, "bundle_path": "/tmp/unused"},
+        {"hf_repo": "org/repository", "hf_revision": "a" * 39},
+        {"hf_repo": "org/repository", "hf_revision": "a" * 41},
+        {"hf_repo": "org/repository", "hf_revision": "g" * 40},
+        {"hf_repo": "org/repository", "hf_revision": "a" * 40, "bundle_path": "x"},
+        {"hf_revision": "a" * 40, "bundle_path": "x"},
     ],
     ids=[
         "neither_source",
         "missing_revision",
+        "empty_repo",
         "floating_revision",
+        "short_hash",
+        "long_hash",
+        "non_hex_hash",
         "two_sources",
         "revision_without_repo",
     ],
 )
-def test_onnx_selector_rejects_invalid_sources(options):
+def test_onnx_config_rejects_invalid_sources(hub_stub, model_type, source):
     """A deployment selects exactly one local bundle or pinned Hub revision."""
-    with pytest.raises((ValueError, TypeError)):
-        build_model({"type": "OnnxClassifier", "conf_limit": 0.1} | options)
+    with pytest.raises(ValidationError, match="bundle_path|hf_"):
+        parse_config({"type": model_type, "conf_limit": 0.1} | source)
+    assert hub_stub == []
 
 
-@pytest.mark.parametrize("conf_limit", [-0.1, 1.1, float("nan")])
-def test_conf_limit_outside_unit_interval_raises(colour_classifier_bundle, conf_limit):
-    """Confidence limits must lie in [0, 1]."""
-    with pytest.raises(ValueError):
-        build_model(
-            _onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit)
-        )
-
-
-@pytest.mark.parametrize("conf_limit", ["0.5", None, True])
-def test_non_numeric_conf_limit_raises(colour_classifier_bundle, conf_limit):
-    """Strings and bools cannot be used as confidence limits."""
-    with pytest.raises(TypeError):
-        build_model(
-            _onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit)
-        )
+@pytest.mark.parametrize("conf_limit", [-0.1, 1.1, float("nan"), "0.5", None, True])
+def test_invalid_conf_limit_raises(colour_classifier_bundle, conf_limit):
+    """Confidence limits are numbers in [0, 1]; strings and bools are not numbers."""
+    config = _onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit)
+    with pytest.raises(ValidationError) as raised:
+        parse_config(config)
+    assert "conf_limit" in _error_fields(raised.value)
 
 
 # ---------------------------------------------------------------------- config files
@@ -827,29 +945,48 @@ def test_read_config_non_mapping_top_level_raises(tmp_path, content):
         read_config(_write_config(tmp_path / "cls.yaml", content))
 
 
-def test_build_model_from_a_mapping(colour_classifier_bundle, colour_images):
+def test_build_model_from_a_parsed_mapping(colour_classifier_bundle, colour_images):
     """Build the selected class without changing the caller's mapping."""
-    config = _onnx_config(colour_classifier_bundle, "classifier")
-    original = dict(config)
+    values = _onnx_config(colour_classifier_bundle, "classifier")
+    original = dict(values)
 
-    model = build_model(config)
+    model = build_model(parse_config(values))
 
     assert type(model) is OnnxClassifier
-    assert config == original
+    assert values == original
     probs, _ = model.predict(colour_images[0])
     assert probs.shape == (len(TAXA),)
 
 
 @pytest.mark.parametrize("config", [["type", "OnnxClassifier"], "OnnxClassifier", None])
-def test_build_model_non_mapping_raises(config):
-    """An in-memory config must be a mapping."""
+def test_parse_config_non_mapping_raises(config):
+    """A config must be a mapping."""
     with pytest.raises(TypeError):
-        build_model(config)
+        parse_config(config)
+
+
+@pytest.mark.parametrize(
+    ("model_type", "base"),
+    [
+        ("YoloDetector", DetectorConfig),
+        ("OnnxDetector", DetectorConfig),
+        ("SpeciesnetDetector", DetectorConfig),
+        ("YoloClassifier", ClassifierConfig),
+        ("OnnxClassifier", ClassifierConfig),
+        ("SpeciesnetClassifier", ClassifierConfig),
+    ],
+)
+def test_parse_config_returns_a_config_of_the_models_role(model_type, base):
+    """The parsed config keeps its `type` and tells whether it describes a detector or a
+    classifier, without loading anything."""
+    config = parse_config(_minimal_config(model_type))
+    assert isinstance(config, base)
+    assert config.type == model_type
 
 
 def test_weights_describe_a_local_graph_path(colour_classifier_bundle):
     """A local bundle names its graph file as its weights."""
-    model = build_model(_onnx_config(colour_classifier_bundle, "classifier"))
+    model = _build(_onnx_config(colour_classifier_bundle, "classifier"))
     assert model.meta.weights == str(colour_classifier_bundle / "model.onnx")
 
 
@@ -879,23 +1016,23 @@ def test_model_class_of_rejects_unknown_or_missing_types(config, error):
         model_class_of(config)
 
 
-def test_load_model_matches_keyword_construction(
+def test_load_model_matches_building_the_parsed_config(
     colour_classifier_bundle, colour_images, tmp_path
 ):
-    """A file selector and direct construction produce the same predictions on real images."""
+    """A file selector and a parsed config object produce the same predictions on real images."""
     config = _onnx_config(colour_classifier_bundle, "classifier")
     from_file = load_model(_write_config(tmp_path / "cls.yaml", config))
-    from_kwargs = OnnxClassifier.from_config(
-        bundle_path=colour_classifier_bundle, conf_limit=config["conf_limit"]
+    from_parsed = OnnxClassifier.from_config(
+        parse_config(config | {"bundle_path": colour_classifier_bundle})
     )
 
     assert type(from_file) is OnnxClassifier
-    assert from_file.meta.info == from_kwargs.meta.info
+    assert from_file.meta.info == from_parsed.meta.info
     for image in colour_images:
         probs_file, payload_file = from_file.predict(image)
-        probs_kwargs, payload_kwargs = from_kwargs.predict(image)
-        assert torch.equal(probs_file, probs_kwargs)
-        assert payload_file == payload_kwargs
+        probs_parsed, payload_parsed = from_parsed.predict(image)
+        assert torch.equal(probs_file, probs_parsed)
+        assert payload_file == payload_parsed
 
 
 def test_load_model_builds_an_onnx_detector(
@@ -927,35 +1064,101 @@ def test_load_model_builds_speciesnet(speciesnet_stub, tmp_path):
 @pytest.mark.parametrize(
     "model_type", [None, "ResNet", "onnxclassifier", "ModelBase", 3]
 )
-def test_load_model_unknown_or_missing_type_raises(
-    colour_classifier_bundle, tmp_path, model_type
-):
-    """Type must name one of the model classes exactly."""
-    config = _onnx_config(colour_classifier_bundle, "classifier")
+def test_parse_config_unknown_or_missing_type_raises(model_type):
+    """Type must name one of the model classes exactly; the error lists them."""
+    config = _minimal_config("OnnxClassifier")
     if model_type is None:
         del config["type"]
     else:
         config["type"] = model_type
-    with pytest.raises(ValueError):
-        load_model(_write_config(tmp_path / "cls.yaml", config))
-
-
-def test_load_model_missing_required_key_raises(colour_classifier_bundle, tmp_path):
-    """A deployment selector must provide a confidence limit."""
-    config = _onnx_config(colour_classifier_bundle, "classifier")
-    del config["conf_limit"]
-    with pytest.raises(TypeError):
-        load_model(_write_config(tmp_path / "cls.yaml", config))
+    with pytest.raises(ValueError) as raised:
+        parse_config(config)
+    for name in (
+        "YoloDetector",
+        "SpeciesnetDetector",
+        "OnnxDetector",
+        "YoloClassifier",
+        "SpeciesnetClassifier",
+        "OnnxClassifier",
+    ):
+        assert name in str(raised.value)
 
 
 @pytest.mark.parametrize(
-    "extra", [{"learning_rate": 0.1}, {"batch_size": 4}, {"apply_softmax": True}]
+    ("model_type", "key"),
+    [
+        ("YoloDetector", "info"),
+        ("YoloDetector", "preprocessing"),
+        ("YoloDetector", "conf_limit"),
+        ("YoloClassifier", "info"),
+        ("YoloClassifier", "preprocessing"),
+        ("YoloClassifier", "conf_limit"),
+        ("YoloClassifier", "classes"),
+        ("OnnxDetector", "conf_limit"),
+        ("OnnxClassifier", "conf_limit"),
+        ("SpeciesnetDetector", "info"),
+        ("SpeciesnetDetector", "preprocessing"),
+        ("SpeciesnetDetector", "conf_limit"),
+        ("SpeciesnetClassifier", "info"),
+        ("SpeciesnetClassifier", "preprocessing"),
+        ("SpeciesnetClassifier", "conf_limit"),
+    ],
 )
-def test_load_model_unknown_key_raises(colour_classifier_bundle, tmp_path, extra):
-    """Unknown and retired settings are errors."""
-    config = _onnx_config(colour_classifier_bundle, "classifier") | extra
-    with pytest.raises(TypeError):
-        load_model(_write_config(tmp_path / "cls.yaml", config))
+def test_parse_config_missing_required_key_raises(model_type, key):
+    """Every backend names a required key that is missing."""
+    config = _minimal_config(model_type)
+    del config[key]
+    with pytest.raises(ValidationError) as raised:
+        parse_config(config)
+    assert key in _error_fields(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("model_type", "key"),
+    [
+        ("YoloDetector", "learning_rate"),
+        ("YoloDetector", "classes"),
+        ("YoloClassifier", "label_map"),
+        ("OnnxDetector", "info"),
+        ("OnnxDetector", "preprocessing"),
+        ("OnnxClassifier", "batch_size"),
+        ("OnnxClassifier", "apply_softmax"),
+        ("OnnxClassifier", "label_map"),
+        ("SpeciesnetDetector", "classes"),
+        ("SpeciesnetClassifier", "label_map"),
+    ],
+)
+def test_parse_config_unknown_key_raises(model_type, key):
+    """Unknown, retired and other backends' settings are errors that name the key."""
+    config = _minimal_config(model_type) | {key: 1}
+    with pytest.raises(ValidationError) as raised:
+        parse_config(config)
+    assert key in _error_fields(raised.value)
+
+
+@pytest.mark.parametrize(
+    "extra", [{}, {"label_map": None}], ids=["missing", "bare_yaml_key"]
+)
+@pytest.mark.parametrize(
+    "model_type", ["YoloDetector", "OnnxDetector", "SpeciesnetDetector"]
+)
+def test_parse_config_detector_without_label_map_renames_nothing(model_type, extra):
+    """A missing and a bare `label_map:` key mean an empty map for every detector backend."""
+    config = _minimal_config(model_type)
+    config.pop("label_map", None)
+    assert parse_config(config | extra).label_map == {}
+
+
+@pytest.mark.parametrize(
+    "model_type",
+    ["YoloDetector", "YoloClassifier", "SpeciesnetDetector", "SpeciesnetClassifier"],
+)
+def test_parse_config_unknown_info_key_raises(model_type):
+    """A misspelled key inside `info` is an error that names the key."""
+    config = _minimal_config(model_type) | {"info": INFO | {"verison": "1"}}
+    with pytest.raises(ValidationError) as raised:
+        parse_config(config)
+    assert "verison" in _error_fields(raised.value)
 
 
 # ------------------------------------------------------------------ Hugging Face Hub
@@ -1003,20 +1206,16 @@ def test_hf_download_uses_configured_repo_file_and_revision(
 
 
 @pytest.mark.parametrize(
-    ("local", "repo", "filename", "revision"),
+    "model_path",
     [
-        ("model.pt", "org/repo", "model.pt", None),
-        (None, "org/repo", None, None),
-        ("model.pt", None, "other.pt", None),
-        ("model.pt", None, None, "v1"),
+        "yolo26n.pt",
+        "./models/speciesnet/",
+        "kaggle:google/speciesnet/pyTorch/v4.0.3a/1",
     ],
 )
-def test_invalid_legacy_weight_sources_fail_before_download(
-    hub_stub, local, repo, filename, revision
-):
-    """Conflicting and incomplete single-file selectors do not contact the Hub."""
-    with pytest.raises(ValueError):
-        resolve_weights(local, repo, filename, revision)
+def test_local_weights_are_passed_through_untouched(hub_stub, model_path):
+    """Paths and backend identifiers are returned as given, without contacting the Hub."""
+    assert resolve_weights(model_path, None, None, None) == model_path
     assert hub_stub == []
 
 
@@ -1100,9 +1299,7 @@ def test_yolo_detector_returns_labelled_boxes_of_all_classes(
     """The pretrained COCO detector: every box of every class is kept and labelled with its
     COCO name, with the same scores as a plain ultralytics call, sorted above conf_limit."""
     weights = yolo_weights("yolo26n.pt")
-    model = YoloDetector.from_config(
-        info=INFO, model_path=weights, preprocessing={}, conf_limit=0.25
-    )
+    model = _build(_yolo_config("detector", model_path=weights, conf_limit=0.25))
     image = _open_rgb(ultralytics_images["bus"])
     scores, detections = model.predict(image)
 
@@ -1118,12 +1315,13 @@ def test_yolo_detector_returns_labelled_boxes_of_all_classes(
 
 def test_yolo_label_map_renames_coco_labels(yolo_weights, ultralytics_images):
     """label_map renames COCO names: `bus` becomes `vehicle`, other labels stay."""
-    model = YoloDetector.from_config(
-        info=INFO,
-        model_path=yolo_weights("yolo26n.pt"),
-        preprocessing={},
-        conf_limit=0.25,
-        label_map={"bus": "vehicle"},
+    model = _build(
+        _yolo_config(
+            "detector",
+            model_path=yolo_weights("yolo26n.pt"),
+            conf_limit=0.25,
+            label_map={"bus": "vehicle"},
+        )
     )
     _, detections = model.predict(_open_rgb(ultralytics_images["bus"]))
     labels = {d.detected_class for d in detections}
@@ -1135,12 +1333,13 @@ def test_yolo_label_map_renames_coco_labels(yolo_weights, ultralytics_images):
 def test_yolo_label_map_with_unknown_label_raises(yolo_weights):
     """A label_map key that is no COCO name of the loaded model is rejected after loading."""
     with pytest.raises(ValueError, match="buss"):
-        YoloDetector.from_config(
-            info=INFO,
-            model_path=yolo_weights("yolo26n.pt"),
-            preprocessing={},
-            conf_limit=0.25,
-            label_map={"buss": "vehicle"},
+        _build(
+            _yolo_config(
+                "detector",
+                model_path=yolo_weights("yolo26n.pt"),
+                conf_limit=0.25,
+                label_map={"buss": "vehicle"},
+            )
         )
 
 
@@ -1148,11 +1347,13 @@ def test_yolo_applies_configured_preprocessing(yolo_weights, ultralytics_images)
     """Configured transforms run before YOLO: a horizontal flip config gives the same
     detections as running ultralytics on the mirrored image."""
     weights = yolo_weights("yolo26n.pt")
-    model = YoloDetector.from_config(
-        info=INFO,
-        model_path=weights,
-        preprocessing={"random_horizontal_flip": {"p": 1.0}},
-        conf_limit=0.25,
+    model = _build(
+        _yolo_config(
+            "detector",
+            model_path=weights,
+            preprocessing={"random_horizontal_flip": {"p": 1.0}},
+            conf_limit=0.25,
+        )
     )
     image = _open_rgb(ultralytics_images["bus"])
     scores, _ = model.predict(image)
@@ -1170,22 +1371,25 @@ def test_yolo_missing_non_asset_path_raises_without_network(tmp_path, monkeypatc
 
     monkeypatch.setattr(socket.socket, "connect", record_connect)
     with pytest.raises(FileNotFoundError):
-        YoloDetector.from_config(
-            info=INFO,
-            model_path=tmp_path / "rodnet.pt",
-            preprocessing={},
-            conf_limit=0.25,
+        _build(
+            _yolo_config(
+                "detector",
+                model_path=tmp_path / "rodnet.pt",
+                conf_limit=0.25,
+            )
         )
     assert attempts == []
 
 
 def test_yolo_rejects_non_pil_preprocessing_output(yolo_weights, ultralytics_images):
     """YOLO preprocesses internally, so configured transforms must keep PIL images."""
-    model = YoloDetector.from_config(
-        info=INFO,
-        model_path=yolo_weights("yolo26n.pt"),
-        preprocessing={"pil_to_tensor": {}},
-        conf_limit=0.25,
+    model = _build(
+        _yolo_config(
+            "detector",
+            model_path=yolo_weights("yolo26n.pt"),
+            preprocessing={"pil_to_tensor": {}},
+            conf_limit=0.25,
+        )
     )
     with pytest.raises(TypeError):
         model.predict(_open_rgb(ultralytics_images["bus"]))
@@ -1197,12 +1401,13 @@ def test_yolo_classifier_maps_probabilities_to_taxonomy(
     """The pretrained ImageNet classifier: full probability vector plus sorted,
     conf_limit-filtered classifications carrying the configured taxonomy."""
     taxa = placeholder_taxa(1000)  # one entry per ImageNet class
-    model = YoloClassifier.from_config(
-        info=INFO,
-        model_path=yolo_weights("yolo26n-cls.pt"),
-        preprocessing={},
-        conf_limit=0.05,
-        classes=taxa,
+    model = _build(
+        _yolo_config(
+            "classifier",
+            model_path=yolo_weights("yolo26n-cls.pt"),
+            conf_limit=0.05,
+            classes=taxa,
+        )
     )
     probs, classifications = model.predict(_open_rgb(ultralytics_images["bus"]))
 
@@ -1244,14 +1449,14 @@ def test_building_a_yolo_model_does_not_import_onnxruntime(yolo_weights, tmp_pat
     not load it (checked in a fresh interpreter, where nothing else has imported it)."""
     script = (
         "import sys\n"
-        "from ml_pipeline.models.model import build_model\n"
-        "build_model({\n"
+        "from ml_pipeline.models.model import build_model, parse_config\n"
+        "build_model(parse_config({\n"
         '    "type": "YoloDetector",\n'
         '    "info": {"name": "yolo"},\n'
         '    "model_path": sys.argv[1],\n'
         '    "preprocessing": {},\n'
         '    "conf_limit": 0.25,\n'
-        "})\n"
+        "}))\n"
         'assert "onnxruntime" not in sys.modules, "onnxruntime was imported"\n'
     )
     result = subprocess.run(
@@ -1267,47 +1472,50 @@ def test_building_a_yolo_model_does_not_import_onnxruntime(yolo_weights, tmp_pat
 def test_yolo_weights_of_the_wrong_task_raise(yolo_weights):
     """Classifier weights for a detector (and vice versa) are rejected at construction."""
     with pytest.raises(ValueError, match="classify") as wrong_task:
-        YoloDetector.from_config(
-            info=INFO,
-            model_path=yolo_weights("yolo26n-cls.pt"),
-            preprocessing={},
-            conf_limit=0.25,
+        _build(
+            _yolo_config(
+                "detector",
+                model_path=yolo_weights("yolo26n-cls.pt"),
+                conf_limit=0.25,
+            )
         )
     assert "YoloDetector needs 'detect'" in str(wrong_task.value)
     with pytest.raises(ValueError, match="detect") as wrong_task:
-        YoloClassifier.from_config(
-            info=INFO,
-            model_path=yolo_weights("yolo26n.pt"),
-            preprocessing={},
-            conf_limit=0.05,
-            classes=placeholder_taxa(80),
+        _build(
+            _yolo_config(
+                "classifier",
+                model_path=yolo_weights("yolo26n.pt"),
+                conf_limit=0.05,
+                classes=placeholder_taxa(80),
+            )
         )
     assert "YoloClassifier needs 'classify'" in str(wrong_task.value)
 
 
 def test_yolo_classifier_taxonomy_gap_fails_before_loading_weights(tmp_path):
-    """A gap in the configured taxonomy is a config error: it is reported before any weights
-    are loaded (here the weights file does not exist)."""
+    """A gap in the configured taxonomy is a config error: it is reported when the config is
+    parsed, before any weights are loaded (here the weights file does not exist)."""
     gap = {"class_name": "Mammalia", "order": "Rodentia", "genus": "Rattus"}
-    with pytest.raises(ValueError, match=r"\bfamily\b"):
-        YoloClassifier.from_config(
-            info=INFO,
-            model_path=tmp_path / "missing.pt",
-            preprocessing={},
-            conf_limit=0.05,
-            classes=[{"common_name": "blank"}, gap],
+    with pytest.raises(ValidationError, match="class index 1 has a gap: family"):
+        _build(
+            _yolo_config(
+                "classifier",
+                model_path=tmp_path / "missing.pt",
+                classes=[{"common_name": "blank"}, gap],
+            )
         )
 
 
 def test_yolo_classifier_taxonomy_count_mismatch_raises(yolo_weights):
     """The number of taxonomy entries must equal the model's number of classes."""
     with pytest.raises(ValueError):
-        YoloClassifier.from_config(
-            info=INFO,
-            model_path=yolo_weights("yolo26n-cls.pt"),
-            preprocessing={},
-            conf_limit=0.05,
-            classes=placeholder_taxa(999),
+        _build(
+            _yolo_config(
+                "classifier",
+                model_path=yolo_weights("yolo26n-cls.pt"),
+                conf_limit=0.05,
+                classes=placeholder_taxa(999),
+            )
         )
 
 
@@ -1472,7 +1680,9 @@ def speciesnet_stub(monkeypatch):
 
 def test_model_without_bundle_gets_a_default_card(speciesnet_stub):
     """Models without a bundle README get a card built from their info and weights."""
-    model = SpeciesnetDetector.from_config(info=INFO, preprocessing={}, conf_limit=0.1)
+    model = _build(_speciesnet_config("detector"))
+    assert type(model.meta.info) is ModelInfo
+    assert model.meta.info == ModelInfo(**INFO)
     assert (
         model.meta.card
         == f"# tiny-model\n\nVersion: 0\n\ntest model\n\nWeights: {model.meta.weights}\n"
@@ -1520,7 +1730,7 @@ def test_speciesnet_gets_a_placeholder_filepath(
 
 def test_speciesnet_defaults_to_v403b(speciesnet_stub):
     """Without model_path the pinned SpeciesNet v4.0.3b Kaggle model is requested."""
-    SpeciesnetDetector.from_config(info=INFO, preprocessing={}, conf_limit=0.1)
+    _build(_speciesnet_config("detector"))
     assert speciesnet_stub.instances[-1].model_name == SPECIESNET_V403B
 
 
@@ -1529,83 +1739,86 @@ def test_speciesnet_defaults_to_v403b(speciesnet_stub):
 )
 def test_speciesnet_passes_model_path_unchanged(speciesnet_stub, model_path):
     """Local folders and Kaggle ids reach the SDK exactly as configured."""
-    SpeciesnetDetector.from_config(
-        info=INFO, model_path=model_path, preprocessing={}, conf_limit=0.1
-    )
+    _build(_speciesnet_config("detector", model_path=model_path))
     assert speciesnet_stub.instances[-1].model_name == model_path
 
 
 def test_speciesnet_runs_on_cpu(speciesnet_stub):
     """The SDK picks its own device (the stub pretends CUDA); the pipeline forces CPU."""
-    SpeciesnetDetector.from_config(info=INFO, preprocessing={}, conf_limit=0.1)
+    _build(_speciesnet_config("detector"))
     detector = speciesnet_stub.instances[-1]
     assert detector.device == "cpu"
     assert detector.model.moved
     assert all(p.device.type == "cpu" for p in detector.model.parameters())
 
 
-def test_speciesnet_hub_download_not_implemented(speciesnet_stub, hub_stub):
+@pytest.mark.parametrize("role", ["detector", "classifier"])
+@pytest.mark.parametrize(
+    "hub_args",
+    [
+        {"hf_repo": "org/speciesnet"},
+        {"hf_repo": "org/speciesnet", "hf_filename": "m.pt"},
+    ],
+    ids=["repo_only", "repo_and_filename"],
+)
+def test_speciesnet_config_refuses_hf_repo(hub_stub, role, hub_args):
     """hf_repo/hf_filename fetch one file, but a SpeciesNet model is a folder."""
-    with pytest.raises(NotImplementedError):
-        SpeciesnetDetector.from_config(
-            info=INFO,
-            hf_repo="org/speciesnet",
-            hf_filename="model.pt",
-            preprocessing={},
-            conf_limit=0.1,
-        )
+    reason = re.escape(
+        "hf_repo + hf_filename fetch a single file, but a SpeciesNet model is a folder"
+    )
+    with pytest.raises(ValidationError, match=reason):
+        parse_config(_speciesnet_config(role, **hub_args))
     assert hub_stub == []
 
 
+@pytest.mark.parametrize("role", ["detector", "classifier"])
+@pytest.mark.parametrize("key", ["hf_filename", "hf_revision"])
+def test_speciesnet_config_rejects_stray_hub_arguments(role, key):
+    """Without hf_repo, the other Hub arguments are not silently ignored."""
+    with pytest.raises(ValidationError, match=key):
+        parse_config(_speciesnet_config(role, **{key: "x"}))
+
+
+@pytest.mark.parametrize("role", ["detector", "classifier"])
 @pytest.mark.parametrize(
-    "bad_args",
-    [{"preprocessing": {"resize": {"size": [16, 16]}}}, {"conf_limit": 0.005}],
+    "preprocessing", [{"resize": {"size": [16, 16]}}, 3, ["resize"]]
 )
-def test_speciesnet_invalid_settings_raise(speciesnet_stub, bad_args):
-    """SpeciesNet preprocesses itself and has a 0.01 score floor."""
-    kwargs = {"info": INFO, "preprocessing": {}, "conf_limit": 0.1} | bad_args
-    with pytest.raises(ValueError):
-        SpeciesnetDetector.from_config(**kwargs)
-    assert speciesnet_stub.instances == []
+def test_speciesnet_config_requires_empty_preprocessing(role, preprocessing):
+    """SpeciesNet preprocesses images itself."""
+    with pytest.raises(ValidationError, match="preprocessing"):
+        parse_config(_speciesnet_config(role, preprocessing=preprocessing))
+
+
+@pytest.mark.parametrize("conf_limit", [0.0, 0.005, "0.5", None])
+def test_speciesnet_detector_config_rejects_invalid_conf_limits(conf_limit):
+    """The SDK has a 0.01 score floor; non-numbers are rejected like for every model."""
+    with pytest.raises(ValidationError, match="conf_limit"):
+        parse_config(_speciesnet_config("detector", conf_limit=conf_limit))
+
+
+def test_speciesnet_classifier_config_has_no_score_floor():
+    """Only the SDK detector drops low scores; the classifier accepts any limit in [0, 1]."""
+    assert (
+        parse_config(_speciesnet_config("classifier", conf_limit=0.0)).conf_limit == 0
+    )
 
 
 def test_speciesnet_accepts_its_score_floor(speciesnet_stub):
     """conf_limit 0.01, the SDK's floor itself, is valid."""
-    SpeciesnetDetector.from_config(info=INFO, preprocessing={}, conf_limit=0.01)
+    _build(_speciesnet_config("detector", conf_limit=0.01))
     assert len(speciesnet_stub.instances) == 1
-
-
-@pytest.mark.parametrize("preprocessing", [3, ["resize"]])
-def test_speciesnet_non_mapping_preprocessing_raises(speciesnet_stub, preprocessing):
-    """A preprocessing node that is not a mapping is a TypeError, as for every model."""
-    with pytest.raises(TypeError):
-        SpeciesnetDetector.from_config(
-            info=INFO, preprocessing=preprocessing, conf_limit=0.1
-        )
-    assert speciesnet_stub.instances == []
-
-
-@pytest.mark.parametrize("conf_limit", ["0.5", None])
-def test_speciesnet_non_numeric_conf_limit_raises(speciesnet_stub, conf_limit):
-    """A non-numeric conf_limit gets the explicit TypeError, not a comparison error."""
-    with pytest.raises(TypeError, match="conf_limit"):
-        SpeciesnetDetector.from_config(
-            info=INFO, preprocessing={}, conf_limit=conf_limit
-        )
 
 
 @pytest.mark.parametrize("preprocessing", [{}, None])
 def test_speciesnet_accepts_empty_preprocessing(speciesnet_stub, preprocessing):
     """An empty preprocessing node, `{}` or YAML null, is accepted."""
-    SpeciesnetDetector.from_config(
-        info=INFO, preprocessing=preprocessing, conf_limit=0.1
-    )
+    _build(_speciesnet_config("detector", preprocessing=preprocessing))
     assert len(speciesnet_stub.instances) == 1
 
 
 def test_speciesnet_weights_name_the_default_model(speciesnet_stub):
     """Without model_path, the weights are the pinned default Kaggle model."""
-    model = SpeciesnetDetector.from_config(info=INFO, preprocessing={}, conf_limit=0.1)
+    model = _build(_speciesnet_config("detector"))
     assert model.meta.weights == SPECIESNET_V403B
 
 
@@ -1729,10 +1942,9 @@ def speciesnet_classifier_stub(monkeypatch):
 
 
 def make_speciesnet_classifier(**overrides) -> SpeciesnetClassifier:
-    """Load a SpeciesnetClassifier through `from_config` (for tests that patch the SDK class),
-    with test defaults, overridable per test."""
-    kwargs = {"info": INFO, "preprocessing": {}, "conf_limit": 0.1} | overrides
-    return SpeciesnetClassifier.from_config(**kwargs)
+    """Parse a config and load a SpeciesnetClassifier from it (for tests that patch the SDK
+    class), with test defaults, overridable per test."""
+    return _build(_speciesnet_config("classifier", **overrides))
 
 
 @pytest.fixture(scope="session")
@@ -1965,12 +2177,11 @@ def test_speciesnet_classifier_rejects_duplicate_label_lines(
 def test_speciesnet_classifier_rejects_a_taxonomy_gap(build_speciesnet_classifier):
     """A label with an order and a genus but no family is a gap; the error names the class index
     and the missing rank."""
-    with pytest.raises(ValueError, match=r"\bfamily\b") as raised:
+    with pytest.raises(ValueError, match="class index 1 has a gap: family"):
         build_speciesnet_classifier(
             labels=["u0;;;;;;blank", "u1;mammalia;rodentia;;rattus;;"],
             scores=[0.5, 0.5],
         )
-    assert re.search(r"\b1\b", str(raised.value))
 
 
 def _incomplete_info_json(*args, **kwargs):
@@ -1983,9 +2194,7 @@ def _incomplete_info_json(*args, **kwargs):
     [
         (
             "SpeciesNetDetector",
-            lambda: SpeciesnetDetector.from_config(
-                info=INFO, preprocessing={}, conf_limit=0.1
-            ),
+            lambda: _build(_speciesnet_config("detector")),
         ),
         ("SpeciesNetClassifier", make_speciesnet_classifier),
     ],
@@ -2005,30 +2214,15 @@ def test_speciesnet_classifier_rejects_whole_image_models(build_speciesnet_class
         build_speciesnet_classifier(model_type="full_image")
 
 
-def test_speciesnet_classifier_hub_download_not_implemented(
-    speciesnet_classifier_stub, hub_stub
-):
-    """hf_repo/hf_filename fetch one file, but a SpeciesNet model is a folder."""
-    with pytest.raises(NotImplementedError):
-        make_speciesnet_classifier(hf_repo="org/speciesnet", hf_filename="model.pt")
-    assert hub_stub == []
-
-
 @pytest.mark.parametrize(
-    ("bad_args", "error"),
-    [
-        ({"preprocessing": {"resize": {"size": [16, 16]}}}, ValueError),
-        ({"classes": TAXA}, TypeError),
-        ({"conf_limit": 1.5}, ValueError),
-    ],
+    ("bad_args", "key"),
+    [({"classes": TAXA}, "classes"), ({"conf_limit": 1.5}, "conf_limit")],
 )
-def test_speciesnet_classifier_invalid_settings_raise(
-    speciesnet_classifier_stub, bad_args, error
-):
-    """SpeciesNet preprocesses itself and brings its own taxonomy; checked before loading."""
-    with pytest.raises(error):
-        make_speciesnet_classifier(**bad_args)
-    assert speciesnet_classifier_stub.instances == []
+def test_speciesnet_classifier_config_rejects_invalid_settings(bad_args, key):
+    """SpeciesNet brings its own taxonomy, and limits lie in [0, 1]."""
+    with pytest.raises(ValidationError) as raised:
+        parse_config(_speciesnet_config("classifier", **bad_args))
+    assert key in _error_fields(raised.value)
 
 
 def test_load_model_builds_the_speciesnet_classifier(
@@ -2063,9 +2257,7 @@ def test_real_speciesnet_detects_rodent_and_people(ultralytics_images):
     if "SPECIESNET_MODEL" in os.environ:
         model_kwargs["model_path"] = os.environ["SPECIESNET_MODEL"]
 
-    model = SpeciesnetDetector.from_config(
-        info=INFO, preprocessing={}, conf_limit=0.5, **model_kwargs
-    )
+    model = _build(_speciesnet_config("detector", conf_limit=0.5, **model_kwargs))
     _, rodent = model.predict(_open_rgb(Path(__file__).parent / "data" / "rodent.jpg"))
     _, people = model.predict(_open_rgb(ultralytics_images["zidane"]))
 

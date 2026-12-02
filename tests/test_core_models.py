@@ -17,7 +17,7 @@ from PIL import Image
 
 from ml_pipeline.core.classifier import Classifier
 from ml_pipeline.core.detector import Detector
-from ml_pipeline.core.types import Classification, ModelMeta, Taxon
+from ml_pipeline.core.types import Classification, ModelMeta, Taxon, Taxonomy
 from tests.taxonomy_support import deepest_rank, probability_vector, weighted_taxa
 
 PROPERTY_SETTINGS = settings(deadline=None, max_examples=50)
@@ -68,7 +68,7 @@ class FakeClassifier(Classifier):
         classes: list[Taxon],
         probabilities: list[float] | torch.Tensor | None = None,
     ):
-        super().__init__(meta=meta, classes=classes)
+        super().__init__(meta=meta, classes=Taxonomy(classes))
         if probabilities is None:
             probabilities = [1 / len(classes)] * len(classes)
         self.probabilities = torch.as_tensor(probabilities, dtype=torch.float32)
@@ -295,19 +295,6 @@ def test_classifier_exposes_its_meta_and_classes(make_meta):
     classifier = FakeClassifier(meta=make_meta(0.3), classes=taxa)
     assert classifier.meta == make_meta(0.3)
     assert classifier.classes == taxa
-
-
-def test_classifier_requires_classes(make_meta):
-    """A classifier without any class is an error."""
-    with pytest.raises(ValueError):
-        FakeClassifier(meta=make_meta(0.0), classes=[])
-
-
-def test_classifier_rejects_a_taxonomy_gap(make_meta):
-    """An order and a genus without a family is a gap in the taxonomy."""
-    gap = Taxon(class_name="Mammalia", order="Rodentia", genus="Rattus")
-    with pytest.raises(ValueError, match=r"\bfamily\b"):
-        FakeClassifier(meta=make_meta(0.0), classes=[Taxon(common_name="blank"), gap])
 
 
 # ------------------------------------------------------------------ predict input
