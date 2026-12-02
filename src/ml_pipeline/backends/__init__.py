@@ -11,9 +11,8 @@ Every model follows one contract:
   versioned serving manifest; the other backends use their existing weights and config;
 - each backend preprocesses inside its raw hook with the model's torchvision v2 transforms or its
   own built-in transforms;
-- `predict(image)` takes one RGB PIL image (loading files is the caller's job) and returns
-  `(probabilities, payload)`: detectors return box scores and labelled `Detection`s,
-  classifiers return the full probability vector and `Classification`s (of the classes that
+- `predict(image)` takes one RGB PIL image (loading files is the caller's job). Detectors
+  return labelled `Detection`s, classifiers return `Classification`s (of the classes that
   reach the confidence limit or, if none does, of higher taxa, see `core.rollup`).
 
 There is no batching: every call processes one image. All inference runs on CPU.

@@ -56,10 +56,8 @@ def _detect_and_classify(
     image: Image.Image, detector: Detector, classifier: Classifier
 ) -> list[Detection]:
     """Detect objects in a loaded image and classify the crop of each animal detection."""
-    _, detections = detector.predict(image)
+    detections = detector.predict(image)
     for detection in detections:
         if detection.detected_class == CLASSIFIED_LABEL:
-            _, detection.classifications = classifier.predict(
-                crop(image, detection.bbox)
-            )
+            detection.classifications = classifier.predict(crop(image, detection.bbox))
     return detections

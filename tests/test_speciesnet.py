@@ -141,14 +141,16 @@ def test_speciesnet_returns_labelled_boxes_as_xyxy(
     """All boxes >= conf_limit survive with their SDK label, converted from xywh to xyxy,
     sorted by score, and within the image."""
     model = build_speciesnet_detector(detections, conf_limit=conf_limit)
-    scores, result = model.predict(colour_images[0])
+    result = model.predict(colour_images[0])
 
     expected = sorted(
         (d for d in detections if d["conf"] >= conf_limit),
         key=lambda d: d["conf"],
         reverse=True,
     )
-    assert scores.tolist() == pytest.approx([d["conf"] for d in expected])
+    assert [d.confidence for d in result] == pytest.approx(
+        [d["conf"] for d in expected]
+    )
     assert [d.detected_class for d in result] == [d["label"] for d in expected]
     for detection, sdk in zip(result, expected):
         x, y, w, h = sdk["bbox"]
@@ -216,21 +218,18 @@ def test_speciesnet_label_set(build_speciesnet_detector):
     assert build_speciesnet_detector().labels == ("animal", "human", "vehicle")
 
 
-def test_speciesnet_keeps_human_and_vehicle(
-    colour_images, build_speciesnet_detector, payload_checks
-):
+def test_speciesnet_keeps_human_and_vehicle(colour_images, build_speciesnet_detector):
     """Humans and vehicles are returned with their SDK label, not dropped."""
     model = build_speciesnet_detector()
-    scores, detections = model.predict(colour_images[0])
+    detections = model.predict(colour_images[0])
     assert [d.detected_class for d in detections] == ["human", "animal", "vehicle"]
-    assert scores.tolist() == pytest.approx([0.9, 0.8, 0.3])
-    payload_checks.ordinary_tensor(scores)
+    assert [d.confidence for d in detections] == pytest.approx([0.9, 0.8, 0.3])
 
 
 def test_speciesnet_label_map(colour_images, build_speciesnet_detector):
     """label_map renames SDK labels like any other detector's."""
     model = build_speciesnet_detector(label_map={"human": "person"})
-    _, detections = model.predict(colour_images[0])
+    detections = model.predict(colour_images[0])
     assert [d.detected_class for d in detections] == ["person", "animal", "vehicle"]
 
 
@@ -527,27 +526,30 @@ def test_speciesnet_classifier_taxonomy_comes_from_the_labels(
     assert build_speciesnet_classifier().classes == SPECIESNET_TAXA
 
 
-def test_speciesnet_classifier_returns_probabilities_in_label_order(
-    colour_images, build_speciesnet_classifier, payload_checks
+@pytest.mark.parametrize(("conf_limit", "count"), [(0.0, 5), (0.1, 4)])
+def test_speciesnet_classifier_pairs_each_label_with_its_score(
+    colour_images, conf_limit, count, build_speciesnet_classifier
 ):
-    """The probability vector follows the label index, not the SDK's score order, also for labels
-    that differ only in their uuid; the payload holds the classes >= conf_limit, sorted, with
-    their taxonomy."""
-    probs, classifications = build_speciesnet_classifier(conf_limit=0.1).predict(
+    """Each score belongs to the taxonomy of its label index, not of its position in the SDK's
+    score order, and labels that differ only in their uuid are listed separately; the result
+    holds the classes >= conf_limit, sorted."""
+    classifications = build_speciesnet_classifier(conf_limit=conf_limit).predict(
         colour_images[0]
     )
 
-    assert probs.tolist() == pytest.approx(SPECIESNET_SCORES)
     assert [c.confidence for c in classifications] == pytest.approx(
-        [0.4, 0.3, 0.15, 0.1]
+        [0.4, 0.3, 0.15, 0.1, 0.05][:count]
     )
     assert [c.model_dump(exclude={"confidence"}) for c in classifications] == [
-        SPECIESNET_TAXA[1].model_dump(),
-        SCIURIDAE.model_dump(),
-        SCIURIDAE.model_dump(),
-        SPECIESNET_TAXA[4].model_dump(),
+        taxon.model_dump()
+        for taxon in [
+            SPECIESNET_TAXA[1],
+            SCIURIDAE,
+            SCIURIDAE,
+            SPECIESNET_TAXA[4],
+            SPECIESNET_TAXA[2],
+        ][:count]
     ]
-    payload_checks.ordinary_tensor(probs)
 
 
 @st.composite
@@ -569,29 +571,30 @@ def labelled_scores(draw):
 def test_speciesnet_classifier_reorders_and_filters_any_scores(
     colour_images, case, conf_limit, build_speciesnet_classifier, payload_checks
 ):
-    """For any labels and scores (ties included): the probability vector is the scores in label
-    order; if any score passes conf_limit, the classifications are exactly the scores >=
-    conf_limit, descending, each with the taxonomy of its own label, otherwise only rolled-up
+    """For any labels and scores (ties included): at conf_limit 0 every label's taxonomy is
+    listed with its own score, descending with ties in label order. If any score passes
+    conf_limit, the classifications are exactly those entries, otherwise only rolled-up
     entries >= conf_limit. The SDK's softmax scores are taken as given, so the drawn scores need
     not sum to 1."""
     labels, scores = case
-    probs, classifications = build_speciesnet_classifier(
-        labels=labels, scores=scores, conf_limit=conf_limit
-    ).predict(colour_images[0])
+    classifications, everything = [
+        build_speciesnet_classifier(
+            labels=labels, scores=scores, conf_limit=limit
+        ).predict(colour_images[0])
+        for limit in (conf_limit, 0.0)
+    ]
 
-    assert probs.tolist() == pytest.approx(scores)
-    expected = sorted((score for score in scores if score >= conf_limit), reverse=True)
-    if expected:
-        assert [c.confidence for c in classifications] == pytest.approx(expected)
-        # taxonomy per label (as a multiset: the order between tied scores is open)
-        expected_pairs = sorted(
-            (label.split(";")[4], score)
-            for label, score in zip(labels, scores)
-            if score >= conf_limit
-        )
-        assert sorted(
-            (c.genus, c.confidence) for c in classifications
-        ) == pytest.approx(expected_pairs)
+    # sorted() is stable, so ties keep the label order
+    ordered = sorted(zip(labels, scores), key=lambda pair: -pair[1])
+    assert [c.genus for c in everything] == [
+        label.split(";")[4] for label, _ in ordered
+    ]
+    assert [c.confidence for c in everything] == pytest.approx(
+        [score for _, score in ordered]
+    )
+    passing = [c for c in everything if c.confidence >= conf_limit]
+    if passing:
+        assert classifications == passing
     else:
         confidences = [c.confidence for c in classifications]
         assert confidences == sorted(confidences, reverse=True)
@@ -616,12 +619,16 @@ def test_speciesnet_classifier_reorders_and_filters_any_scores(
 def test_speciesnet_classifier_rolls_up_when_no_class_passes(
     colour_images, conf_limit, taxon, confidence, build_speciesnet_classifier
 ):
-    """No label passes on its own: the label taxonomy is summed upward; the probabilities stay raw."""
-    probs, classifications = build_speciesnet_classifier(conf_limit=conf_limit).predict(
-        colour_images[0]
-    )
+    """No label passes on its own: the label taxonomy is summed upward; at conf_limit 0 every
+    score is listed, descending."""
+    classifications, everything = [
+        build_speciesnet_classifier(conf_limit=limit).predict(colour_images[0])
+        for limit in (conf_limit, 0.0)
+    ]
 
-    assert probs.tolist() == pytest.approx(SPECIESNET_SCORES)
+    assert [c.confidence for c in everything] == pytest.approx(
+        sorted(SPECIESNET_SCORES, reverse=True)
+    )
     (rolled_up,) = classifications
     assert rolled_up.model_dump(exclude={"confidence"}) == taxon.model_dump()
     assert rolled_up.confidence == pytest.approx(confidence)
@@ -658,7 +665,7 @@ def test_speciesnet_classifier_reports_passing_classes_or_one_higher_level(
         data.draw(st.integers(0, total - 1), label="limit weight") + 0.5
     ) / total
     scores = taxonomy.probability_vector(weights).tolist()
-    _, classifications = build_speciesnet_classifier(
+    classifications = build_speciesnet_classifier(
         labels=labels, scores=scores, conf_limit=conf_limit
     ).predict(colour_images[0])
 
@@ -828,8 +835,8 @@ def test_real_speciesnet_detects_rodent_and_people(
     model = model_kit.build(
         speciesnet_config(model_kit, "detector", conf_limit=0.5, **model_kwargs)
     )
-    _, rodent = model.predict(open_rgb(Path(__file__).parent / "data" / "rodent.jpg"))
-    _, people = model.predict(open_rgb(ultralytics_images["zidane"]))
+    rodent = model.predict(open_rgb(Path(__file__).parent / "data" / "rodent.jpg"))
+    people = model.predict(open_rgb(ultralytics_images["zidane"]))
 
     assert "animal" in {d.detected_class for d in rodent}
     labels = {d.detected_class for d in people}

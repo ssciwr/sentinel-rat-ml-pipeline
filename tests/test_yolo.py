@@ -210,16 +210,17 @@ def test_yolo_detector_returns_labelled_boxes_of_all_classes(
         yolo_config("detector", model_path=weights, conf_limit=0.25)
     )
     image = open_rgb(ultralytics_images["bus"])
-    scores, detections = model.predict(image)
+    detections = model.predict(image)
 
     expected = _direct_yolo_detections(weights, image, conf=0.25)
-    assert scores.tolist() == pytest.approx([score for score, _ in expected], abs=1e-4)
+    assert [d.confidence for d in detections] == pytest.approx(
+        [score for score, _ in expected], abs=1e-4
+    )
     # compared as sorted (score, label) pairs, so exactly tied scores cannot flip the order
     returned = sorted((round(d.confidence, 4), d.detected_class) for d in detections)
     assert returned == sorted((round(score, 4), name) for score, name in expected)
     assert {"person", "bus"} <= {d.detected_class for d in detections}
-    payload_checks.detector_payload(scores, detections, conf_limit=0.25)
-    payload_checks.ordinary_tensor(scores)
+    payload_checks.detector_payload(detections, conf_limit=0.25)
 
 
 def test_yolo_label_map_renames_coco_labels(
@@ -234,7 +235,7 @@ def test_yolo_label_map_renames_coco_labels(
             label_map={"bus": "vehicle"},
         )
     )
-    _, detections = model.predict(open_rgb(ultralytics_images["bus"]))
+    detections = model.predict(open_rgb(ultralytics_images["bus"]))
     labels = {d.detected_class for d in detections}
     assert "vehicle" in labels
     assert "bus" not in labels
@@ -269,9 +270,11 @@ def test_yolo_applies_configured_preprocessing(
         )
     )
     image = open_rgb(ultralytics_images["bus"])
-    scores, _ = model.predict(image)
+    detections = model.predict(image)
     expected = _direct_yolo_detections(weights, ImageOps.mirror(image), conf=0.25)
-    assert scores.tolist() == pytest.approx([score for score, _ in expected], abs=1e-4)
+    assert [d.confidence for d in detections] == pytest.approx(
+        [score for score, _ in expected], abs=1e-4
+    )
 
 
 def test_yolo_missing_non_asset_path_raises_without_network(
@@ -310,10 +313,12 @@ def test_yolo_preprocessing_accepts_an_interpolation_string(
         )
     )
     image = open_rgb(ultralytics_images["bus"])
-    scores, _ = model.predict(image)
+    detections = model.predict(image)
     resize = v2.Resize([320, 320], interpolation=v2.InterpolationMode.BILINEAR)
     expected = _direct_yolo_detections(weights, resize(image), conf=0.25)
-    assert scores.tolist() == pytest.approx([score for score, _ in expected], abs=1e-4)
+    assert [d.confidence for d in detections] == pytest.approx(
+        [score for score, _ in expected], abs=1e-4
+    )
 
 
 def test_yolo_rejects_non_pil_preprocessing_output(
@@ -341,23 +346,29 @@ def test_yolo_classifier_maps_probabilities_to_taxonomy(
     taxonomy,
     yolo_config,
 ):
-    """The pretrained ImageNet classifier: full probability vector plus sorted,
+    """The pretrained ImageNet classifier: every class at conf_limit 0, sorted,
     conf_limit-filtered classifications carrying the configured taxonomy."""
     taxa = taxonomy.placeholder_taxa(1000)  # one entry per ImageNet class
-    model = model_kit.build(
-        yolo_config(
-            "classifier",
-            model_path=yolo_weights("yolo26n-cls.pt"),
-            conf_limit=0.05,
-            classes=taxa,
+    model, unlimited = [
+        model_kit.build(
+            yolo_config(
+                "classifier",
+                model_path=yolo_weights("yolo26n-cls.pt"),
+                conf_limit=conf_limit,
+                classes=taxa,
+            )
         )
-    )
-    probs, classifications = model.predict(open_rgb(ultralytics_images["bus"]))
+        for conf_limit in (0.05, 0.0)
+    ]
+    image = open_rgb(ultralytics_images["bus"])
 
     payload_checks.classifier_payload(
-        probs, classifications, taxa, conf_limit=0.05, sum_atol=1e-4
+        model.predict(image),
+        unlimited.predict(image),
+        taxa,
+        conf_limit=0.05,
+        sum_atol=1e-4,
     )
-    payload_checks.ordinary_tensor(probs)
 
 
 def test_config_files_build_yolo_models(yolo_weights, tmp_path, model_kit, taxonomy):

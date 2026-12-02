@@ -126,21 +126,19 @@ def test_detector_keeps_boxes_from_the_limit_in_descending_order(
     image, make_meta, boxes, conf_limit
 ):
     """Exactly the boxes with score >= conf_limit come back, by descending score, and equal
-    scores keep the backend's order. Scores, boxes and labels stay aligned."""
+    scores keep the backend's order. Confidences, boxes and labels stay aligned."""
     scores, box_labels = boxes
     detector = FakeDetector(
         meta=make_meta(conf_limit), scores=scores, box_labels=box_labels
     )
 
-    kept_scores, detections = detector.predict(image)
+    detections = detector.predict(image)
 
     # sorted() is stable, so ties keep the index order
     expected = sorted(
         (i for i, score in enumerate(scores) if score >= conf_limit),
         key=lambda i: -scores[i],
     )
-    assert kept_scores.tolist() == [scores[i] for i in expected]
-    assert kept_scores.device.type == "cpu"
     assert [d.confidence for d in detections] == [scores[i] for i in expected]
     assert [d.detected_class for d in detections] == [box_labels[i] for i in expected]
     assert [d.bbox.x_min for d in detections] == pytest.approx(
@@ -150,12 +148,9 @@ def test_detector_keeps_boxes_from_the_limit_in_descending_order(
 
 
 def test_detector_returns_empty_results_without_boxes(image, make_meta):
-    """No boxes from the backend: an empty score tensor and no detections."""
-    scores, detections = FakeDetector(
-        meta=make_meta(0.0), scores=[], box_labels=[]
-    ).predict(image)
-    assert scores.shape == (0,)
-    assert detections == []
+    """No boxes from the backend: no detections."""
+    detector = FakeDetector(meta=make_meta(0.0), scores=[], box_labels=[])
+    assert detector.predict(image) == []
 
 
 def test_detector_keeps_a_score_equal_to_the_limit(image, make_meta):
@@ -163,8 +158,8 @@ def test_detector_keeps_a_score_equal_to_the_limit(image, make_meta):
     detector = FakeDetector(
         meta=make_meta(0.5), scores=[0.5, 0.25], box_labels=["animal", "human"]
     )
-    scores, detections = detector.predict(image)
-    assert scores.tolist() == [0.5]
+    detections = detector.predict(image)
+    assert [d.confidence for d in detections] == [0.5]
     assert [d.detected_class for d in detections] == ["animal"]
 
 
@@ -184,7 +179,7 @@ def test_detector_applies_the_label_map(image, make_meta):
         box_labels=["animal", "human", "vehicle"],
         label_map={"animal": "rodent", "vehicle": "car"},
     )
-    _, detections = detector.predict(image)
+    detections = detector.predict(image)
     assert [d.detected_class for d in detections] == ["rodent", "human", "car"]
 
 
@@ -222,9 +217,10 @@ def test_detector_rejects_label_map_keys_that_are_no_labels(make_meta, label_map
 def test_classifier_reports_passing_classes_or_one_higher_level(
     image, make_meta, case, data, taxonomy
 ):
-    """For any gap-free hierarchy and normalised probabilities: if classes pass conf_limit, they
-    are the result, descending with ties in class order; otherwise all entries are rolled-up taxa
-    that pass the limit and share one rank depth. The probabilities are returned as they are."""
+    """For any gap-free hierarchy and normalised probabilities: at conf_limit 0 every class is
+    listed with its probability, descending with ties in class order. If classes pass conf_limit,
+    they are the result; otherwise all entries are rolled-up taxa that pass the limit and share
+    one rank depth."""
     taxa, weights = case
     total = sum(weights)
     # half a weight step between two integers: no comparison depends on float32 rounding
@@ -236,19 +232,20 @@ def test_classifier_reports_passing_classes_or_one_higher_level(
         meta=make_meta(conf_limit), classes=taxa, probabilities=scores
     )
 
-    probabilities, classifications = classifier.predict(image)
+    classifications = classifier.predict(image)
+    everything = FakeClassifier(
+        meta=make_meta(0.0), classes=taxa, probabilities=scores
+    ).predict(image)
 
-    assert torch.equal(probabilities, scores)
     values = scores.tolist()
-    passing = sorted(
-        (i for i, value in enumerate(values) if value >= conf_limit),
-        key=lambda i: -values[i],
-    )
+    # sorted() is stable, so ties keep the class order
+    assert everything == [
+        Classification(**taxa[i].model_dump(), confidence=values[i])
+        for i in sorted(range(len(values)), key=lambda i: -values[i])
+    ]
+    passing = [c for c in everything if c.confidence >= conf_limit]
     if passing:
-        assert classifications == [
-            Classification(**taxa[i].model_dump(), confidence=values[i])
-            for i in passing
-        ]
+        assert classifications == passing
     else:
         confidences = [c.confidence for c in classifications]
         assert confidences == sorted(confidences, reverse=True)
@@ -267,22 +264,19 @@ def test_classifier_orders_passing_classes_descending_with_ties_in_class_order(
     classifier = FakeClassifier(
         meta=make_meta(0.25), classes=taxa, probabilities=[0.25, 0.5, 0.25, 0.0]
     )
-    _, classifications = classifier.predict(image)
+    classifications = classifier.predict(image)
     assert [c.species for c in classifications] == ["b", "a", "c"]
     assert [c.confidence for c in classifications] == [0.5, 0.25, 0.25]
 
 
 def test_classifier_rolls_up_only_if_no_class_passes(image, make_meta):
-    """The two Rattus species pass only together, as their genus; the probabilities stay raw."""
+    """The two Rattus species pass only together, as their genus with their summed probability."""
     taxa = [species("norvegicus"), species("rattus"), species("other")]
     taxa[2] = taxa[2].model_copy(update={"genus": "Mus"})
-    classifier = FakeClassifier(
+    classifications = FakeClassifier(
         meta=make_meta(0.5), classes=taxa, probabilities=[0.35, 0.35, 0.3]
-    )
+    ).predict(image)
 
-    probabilities, classifications = classifier.predict(image)
-
-    assert probabilities.tolist() == pytest.approx([0.35, 0.35, 0.3])
     (rolled_up,) = classifications
     genus = species("x").model_copy(update={"species": None})
     assert rolled_up.model_dump(exclude={"confidence"}) == genus.model_dump()

@@ -836,14 +836,14 @@ classDiagram
         +tuple labels
         +dict label_map
         +output_labels list
-        +predict(image) tuple
+        +predict(image) list
         #_raw_boxes(image)*
     }
     class Classifier {
         <<abstract>>
         +ModelMeta meta
         +list classes
-        +predict(image) tuple
+        +predict(image) list
         #_probabilities(image)*
     }
     class TaxonomyRollup {

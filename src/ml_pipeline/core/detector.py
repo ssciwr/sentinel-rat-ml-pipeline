@@ -49,15 +49,14 @@ class Detector(ABC):
         # dict.fromkeys drops duplicates (label_map may merge labels) and keeps the order
         return list(dict.fromkeys(self._output_label(label) for label in self.labels))
 
-    def predict(self, image: Image.Image) -> tuple[torch.Tensor, list[Detection]]:
+    def predict(self, image: Image.Image) -> list[Detection]:
         """Detect the labelled boxes with score >= `meta.conf_limit` in one image.
 
         Args:
             image: An RGB PIL image.
 
         Returns:
-            The kept box scores (1-D CPU tensor) and the `Detection`s (empty `classifications`)
-            in the same, descending order of score.
+            The `Detection`s (empty `classifications`), in descending order of confidence.
 
         Raises:
             TypeError: `image` is not a PIL image, or the backend cannot take the preprocessed
@@ -69,7 +68,7 @@ class Detector(ABC):
         kept = torch.nonzero(scores >= self.meta.conf_limit).flatten()
         # stable sort: equal scores keep the backend's order, so results are deterministic
         kept = kept[torch.argsort(scores[kept], descending=True, stable=True)]
-        detections = [
+        return [
             Detection(
                 detected_class=self._output_label(labels[index]),
                 confidence=float(scores[index]),
@@ -79,8 +78,6 @@ class Detector(ABC):
                 kept.tolist(), xyxy[kept].tolist()
             )
         ]
-        # indexing copies, so callers get an ordinary tensor even if the backend computed in inference mode
-        return scores[kept], detections
 
     @abstractmethod
     def _raw_boxes(

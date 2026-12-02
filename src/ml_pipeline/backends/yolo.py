@@ -285,6 +285,5 @@ class YoloClassifier(Classifier):
 
     def _probabilities(self, image: Image.Image) -> torch.Tensor:
         """Classify one PIL image."""
-        # clone: ultralytics computes under inference mode; callers get an ordinary tensor
         result = _run_yolo(self.model, self.transform, image)
-        return result.probs.data.cpu().float().clone()
+        return result.probs.data.cpu().float()

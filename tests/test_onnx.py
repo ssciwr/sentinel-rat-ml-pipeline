@@ -11,7 +11,6 @@ from pathlib import Path
 import numpy as np
 import onnx
 import pytest
-import torch
 from huggingface_hub import constants as hub_constants
 from hypothesis import given
 from hypothesis import strategies as st
@@ -138,26 +137,39 @@ def test_onnx_classifier_payload_invariants(
     onnx_config,
     rodent_taxa,
 ):
-    """A complete, ordered probability vector maps to thresholded taxonomy."""
+    """The complete, ordered class listing is thresholded, keeping each class's taxonomy."""
     model = model_kit.build(
         onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit)
     )
+    unlimited = model_kit.build(onnx_config(colour_classifier_bundle, "classifier"))
     for image in colour_images:
-        probs, classifications = model.predict(image)
         payload_checks.classifier_payload(
-            probs, classifications, rodent_taxa, conf_limit, sum_atol=1e-5
+            model.predict(image),
+            unlimited.predict(image),
+            rodent_taxa,
+            conf_limit,
+            sum_atol=1e-5,
         )
 
 
 @pytest.mark.parametrize("conf_limit", [0, 1])
 def test_integer_conf_limit_is_accepted(
-    colour_classifier_bundle, colour_images, conf_limit, model_kit, onnx_config
+    colour_classifier_bundle,
+    colour_images,
+    conf_limit,
+    model_kit,
+    onnx_config,
+    rodent_taxa,
 ):
     """YAML integer confidence limits at either endpoint are valid."""
-    probs, classifications = model_kit.build(
+    classifications = model_kit.build(
         onnx_config(colour_classifier_bundle, "classifier", conf_limit=conf_limit)
     ).predict(colour_images[0])
-    assert len(classifications) == int((probs >= conf_limit).sum())
+    everything = model_kit.build(
+        onnx_config(colour_classifier_bundle, "classifier")
+    ).predict(colour_images[0])
+    assert len(everything) == len(rodent_taxa)
+    assert len(classifications) == sum(c.confidence >= conf_limit for c in everything)
 
 
 def test_onnx_classifier_accepts_different_source_image_sizes(
@@ -166,8 +178,8 @@ def test_onnx_classifier_accepts_different_source_image_sizes(
     """A fixed-shape graph serves different image sizes through its configured resize."""
     model = model_kit.build(onnx_config(colour_classifier_bundle, "classifier"))
     for size in [(32, 32), (48, 40), (7, 13)]:
-        probs, classifications = model.predict(Image.new("RGB", size, (10, 200, 30)))
-        assert probs.shape == (len(rodent_taxa),)
+        classifications = model.predict(Image.new("RGB", size, (10, 200, 30)))
+        assert len(classifications) == len(rodent_taxa)
         assert classifications[0].species == rodent_taxa[1]["species"]
 
 
@@ -185,14 +197,14 @@ def test_onnx_detector_conf_limit(
     model = model_kit.build(
         onnx_config(fixed_detector_bundle, "detector", conf_limit=conf_limit)
     )
-    scores, detections = model.predict(colour_images[0])
+    detections = model.predict(colour_images[0])
     source_scores = [float(np.float32(score)) for _, _, _, _, score, _ in DETECTOR_ROWS]
     expected = sorted(
         (score for score in source_scores if score and score >= conf_limit),
         reverse=True,
     )
-    assert scores.tolist() == pytest.approx(expected)
-    payload_checks.detector_payload(scores, detections, conf_limit)
+    assert [d.confidence for d in detections] == pytest.approx(expected)
+    payload_checks.detector_payload(detections, conf_limit)
 
 
 def test_onnx_detector_checks_only_kept_rows(
@@ -207,10 +219,10 @@ def test_onnx_detector_checks_only_kept_rows(
         classes=DETECTOR_LABELS,
         output=[rows],
     )
-    scores, detections = model_kit.build(
+    detections = model_kit.build(
         onnx_config(bundle, "detector", conf_limit=0.5)
     ).predict(colour_images[0])
-    assert scores.tolist() == pytest.approx([0.9])
+    assert [d.confidence for d in detections] == pytest.approx([0.9])
     assert [d.detected_class for d in detections] == ["animal"]
 
 
@@ -241,8 +253,8 @@ def test_onnx_detector_number_of_rows_may_vary_between_calls(
     )
     model = model_kit.build(onnx_config(bundle, "detector"))
 
-    _, red = model.predict(colour_images[0])
-    _, blue = model.predict(colour_images[2])
+    red = model.predict(colour_images[0])
+    blue = model.predict(colour_images[2])
 
     assert [d.detected_class for d in red] == ["human", "animal"]
     assert [d.detected_class for d in blue] == ["animal"]
@@ -261,7 +273,7 @@ def test_label_map_renames_mapped_labels_only(
         "detector",
         label_map={"animal": "rodent", "vehicle": "car"},
     )
-    _, detections = model_kit.build(config).predict(colour_images[0])
+    detections = model_kit.build(config).predict(colour_images[0])
     assert [d.detected_class for d in detections] == ["human", "rodent", "car"]
 
 
@@ -320,7 +332,8 @@ def test_onnx_classifier_contract_violations_raise(
 def test_onnx_classifier_rolls_up_when_no_class_passes(
     tmp_path, colour_images, model_kit, onnx_bundles, onnx_config, rodent_taxa
 ):
-    """The two Rattus species pass only together, as their genus; the probabilities stay raw."""
+    """The two Rattus species pass only together, as their genus; at conf_limit 0 the classes
+    are listed with their own probabilities."""
     bundle = onnx_bundles.write_constant_bundle(
         tmp_path / "classifier",
         role="classifier",
@@ -329,11 +342,15 @@ def test_onnx_classifier_rolls_up_when_no_class_passes(
         output=[[0.35, 0.35, 0.3]],
     )
 
-    probs, classifications = model_kit.build(
+    classifications = model_kit.build(
         onnx_config(bundle, "classifier", conf_limit=0.5)
     ).predict(colour_images[0])
+    everything = model_kit.build(onnx_config(bundle, "classifier")).predict(
+        colour_images[0]
+    )
 
-    assert probs.tolist() == pytest.approx([0.35, 0.35, 0.3])
+    assert [c.confidence for c in everything] == pytest.approx([0.35, 0.35, 0.3])
+    assert [c.species for c in everything] == [t["species"] for t in rodent_taxa]
     (rolled_up,) = classifications
     genus = Taxon(**rodent_taxa[0] | {"species": None, "common_name": None})
     assert rolled_up.model_dump(exclude={"confidence"}) == genus.model_dump()
@@ -386,28 +403,6 @@ def test_onnx_detector_contract_violations_raise(
         model_kit.build(onnx_config(bundle, "detector", conf_limit=0.25)).predict(
             colour_images[0]
         )
-
-
-@pytest.fixture
-def onnx_models(
-    colour_classifier_bundle, fixed_detector_bundle, model_kit, onnx_config
-):
-    """Build the ONNX classifier and detector to check the shared public prediction contract."""
-    return [
-        model_kit.build(onnx_config(colour_classifier_bundle, "classifier")),
-        model_kit.build(onnx_config(fixed_detector_bundle, "detector")),
-    ]
-
-
-# -------------------------------------------------------------------- returned tensors
-
-
-def test_onnx_models_return_ordinary_tensors(
-    onnx_models, colour_images, payload_checks
-):
-    """ONNX prediction tensors remain writable CPU tensors."""
-    for model in onnx_models:
-        payload_checks.ordinary_tensor(model.predict(colour_images[0])[0])
 
 
 # ------------------------------------------------------------ configuration validation
@@ -644,8 +639,7 @@ def test_building_a_model_leaves_the_mapping_unchanged(
 
     assert type(model) is OnnxClassifier
     assert values == original
-    probs, _ = model.predict(colour_images[0])
-    assert probs.shape == (len(rodent_taxa),)
+    assert len(model.predict(colour_images[0])) == len(rodent_taxa)
 
 
 def test_weights_describe_a_local_graph_path(
@@ -671,10 +665,8 @@ def test_a_config_file_builds_like_the_parsed_config(
     assert type(from_file) is OnnxClassifier
     assert from_file.meta.info == from_parsed.meta.info
     for image in colour_images:
-        probs_file, payload_file = from_file.predict(image)
-        probs_parsed, payload_parsed = from_parsed.predict(image)
-        assert torch.equal(probs_file, probs_parsed)
-        assert payload_file == payload_parsed
+        # at conf_limit 0 the results hold every class's probability
+        assert from_file.predict(image) == from_parsed.predict(image)
 
 
 def test_a_config_file_builds_an_onnx_detector(
@@ -688,7 +680,7 @@ def test_a_config_file_builds_an_onnx_detector(
         model_kit.write_config(tmp_path / "det.yaml", config)
     )
     assert type(model) is OnnxDetector
-    _, detections = model.predict(colour_images[0])
+    detections = model.predict(colour_images[0])
     assert [d.detected_class for d in detections] == ["person", "animal"]
 
 
@@ -718,10 +710,14 @@ def test_onnx_classifier_uses_recipe_order_and_preserves_exported_probabilities(
     )
     model = model_kit.build_from_file(deployment)
 
-    probabilities, classifications = model.predict(striped_image)
+    classifications = model.predict(striped_image)
+    everything = model_kit.build(
+        onnx_bundles.deployment(classifier_bundle, "classifier", conf_limit=0.0)
+    ).predict(striped_image)
 
     # Nearest resizing yields the four original levels; only the middle two survive the crop.
-    assert probabilities.tolist() == pytest.approx([96 / 255, 159 / 255])
+    assert [c.species for c in everything] == ["musculus", "rattus"]
+    assert [c.confidence for c in everything] == pytest.approx([159 / 255, 96 / 255])
     (classification,) = classifications
     assert (classification.genus, classification.species) == ("Mus", "musculus")
     assert classification.confidence == pytest.approx(159 / 255)
@@ -731,12 +727,15 @@ def test_onnx_classifier_can_be_built_repeatedly(
     classifier_bundle: Path, striped_image: Image.Image, model_kit, onnx_bundles
 ) -> None:
     """Repeated model construction produces the same predictions."""
-    deployment = onnx_bundles.deployment(classifier_bundle, "classifier")
+    deployment = onnx_bundles.deployment(classifier_bundle, "classifier", 0.0)
 
-    first, _ = model_kit.build(deployment).predict(striped_image)
-    second, _ = model_kit.build(deployment).predict(striped_image)
+    first = model_kit.build(deployment).predict(striped_image)
+    second = model_kit.build(deployment).predict(striped_image)
 
-    assert first.tolist() == pytest.approx(second.tolist())
+    assert [c.species for c in first] == [c.species for c in second]
+    assert [c.confidence for c in first] == pytest.approx(
+        [c.confidence for c in second]
+    )
 
 
 def test_onnx_manifest_accepts_looser_transform_spellings(
@@ -757,12 +756,13 @@ def test_onnx_manifest_accepts_looser_transform_spellings(
         ],
     )
 
-    probabilities, _ = model_kit.build(
-        onnx_bundles.deployment(classifier_bundle, "classifier")
+    everything = model_kit.build(
+        onnx_bundles.deployment(classifier_bundle, "classifier", conf_limit=0.0)
     ).predict(striped_image)
 
     # the same values as with the fixture's exactly spelled recipe
-    assert probabilities.tolist() == pytest.approx([96 / 255, 159 / 255])
+    assert [c.species for c in everything] == ["musculus", "rattus"]
+    assert [c.confidence for c in everything] == pytest.approx([159 / 255, 96 / 255])
 
 
 @pytest.mark.parametrize(
@@ -785,9 +785,9 @@ def test_onnx_detector_returns_ranked_labeled_boxes_without_padding(
     config = onnx_bundles.deployment(detector_bundle, "detector", conf_limit) | {
         "label_map": {"rodent": "animal", "person": "human"}
     }
-    scores, detections = model_kit.build(config).predict(striped_image)
+    detections = model_kit.build(config).predict(striped_image)
 
-    assert scores.tolist() == expected_scores
+    assert [detection.confidence for detection in detections] == expected_scores
     assert [detection.detected_class for detection in detections] == expected_labels
     assert detections[0].bbox.model_dump() == {
         "x_min": 0.0,
@@ -825,7 +825,7 @@ def test_onnx_classifier_loads_manifest_graph_and_card_from_pinned_hub_snapshot(
 
     assert model.meta.info.name == "tiny-classifier"
     assert model.meta.info.version == "1.2"
-    _, classifications = model.predict(striped_image)
+    classifications = model.predict(striped_image)
     assert [classification.species for classification in classifications] == [
         "musculus"
     ]
