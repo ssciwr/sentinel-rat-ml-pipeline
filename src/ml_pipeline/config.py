@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     ML_PIPELINE_PORT: int = 8000
     DETECTOR_CONFIG: Path | None = None
     CLASSIFIER_CONFIG: Path | None = None
+    # read-only mount; image paths in requests are relative to it
+    WATCH_FOLDER_DOCKER: Path = Path("/data/images")
 
 
 settings = Settings()

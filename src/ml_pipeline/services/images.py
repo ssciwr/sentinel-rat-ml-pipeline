@@ -8,25 +8,37 @@ from PIL import Image, ImageOps
 from ml_pipeline.schemas.analysis import BoundingBox
 
 
-def load_image(path: str | Path) -> Image.Image:
-    """Load an image as RGB, with its EXIF orientation applied.
+def load_image(watch_folder: Path, image_path: str) -> Image.Image:
+    """Load an image from the watch folder as RGB, with its EXIF orientation applied.
 
     The RGB conversion decodes the whole file, so files that are not images fail here. Truncated
     images load as far as they decode: importing the SpeciesNet SDK (done by the model module)
     sets `PIL.ImageFile.LOAD_TRUNCATED_IMAGES = True` process-wide, and the pipeline accepts that.
 
     Args:
-        path: Path of the image file.
+        watch_folder: The folder that image paths are relative to.
+        image_path: Path of the image file, relative to the watch folder.
 
     Returns:
         The decoded RGB image.
 
     Raises:
+        ValueError: The path is absolute, contains a NUL byte or resolves (`..`, symlinks)
+            to a location outside the watch folder.
         OSError: The file is missing, unreadable, a directory or not an image
             (`FileNotFoundError`, `PIL.UnidentifiedImageError`, ...).
         PIL.Image.DecompressionBombError: The image exceeds Pillow's pixel limit.
     """
-    with Image.open(path) as image:
+    if "\x00" in image_path:
+        raise ValueError("image path must not contain NUL bytes")
+    if Path(image_path).is_absolute():
+        raise ValueError("image path must be relative to the watch folder")
+    root = watch_folder.resolve()
+    # resolve() follows symlinks, so a link pointing outside is caught; one staying inside is fine
+    resolved = (root / image_path).resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError("image path must stay inside the watch folder")
+    with Image.open(resolved) as image:
         return ImageOps.exif_transpose(image).convert("RGB")
 
 

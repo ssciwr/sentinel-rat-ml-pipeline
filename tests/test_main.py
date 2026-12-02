@@ -27,7 +27,9 @@ from tests.service_support import (
 CONFIGS_DIR = Path(__file__).parents[1] / "configs"
 
 
-def _fresh_client(monkeypatch, detector_config: Path | None, classifier_config: Path | None) -> TestClient:
+def _fresh_client(
+    monkeypatch, detector_config: Path | None, classifier_config: Path | None
+) -> TestClient:
     """A test client of the app without a session, with the given env settings."""
     monkeypatch.setattr(settings, "DETECTOR_CONFIG", detector_config)
     monkeypatch.setattr(settings, "CLASSIFIER_CONFIG", classifier_config)
@@ -41,6 +43,13 @@ def client(monkeypatch, service_configs) -> TestClient:
     return _fresh_client(monkeypatch, *service_configs)
 
 
+@pytest.fixture
+def served_images(watch_folder, monkeypatch) -> Path:
+    """The watch folder the API reads image paths from (the setting is read at request time)."""
+    monkeypatch.setattr(settings, "WATCH_FOLDER_DOCKER", watch_folder)
+    return watch_folder
+
+
 def test_health_endpoint(client) -> None:
     response = client.get("/health")
     assert response.status_code == 200
@@ -50,21 +59,27 @@ def test_health_endpoint(client) -> None:
 # ------------------------------------------------------------------------------- analyze
 
 
-def test_analyze_endpoint(client, tmp_path) -> None:
+def test_analyze_endpoint(client, served_images) -> None:
     """The response has the README shape: one result per path in order, both models,
-    labelled detections, classifications only for animals, and `error` null."""
-    paths = [str(write_two_colour_image(tmp_path / name)) for name in ("a.png", "b.png")]
+    labelled detections, classifications only for animals, and no `error` key."""
+    names = ["a.png", "b.png"]
+    for name in names:
+        write_two_colour_image(served_images / name)
 
-    response = client.post("/api/v1/analyze", json={"image_paths": paths})
+    response = client.post("/api/v1/analyze", json={"image_paths": names})
 
     assert response.status_code == 200
     results = response.json()["results"]
-    assert [r["image_path"] for r in results] == paths
+    assert [r["image_path"] for r in results] == names
     result = results[0]
-    assert set(result) == {"image_path", "detection_model", "classification_model", "detections", "error"}
+    assert set(result) == {
+        "image_path",
+        "detection_model",
+        "classification_model",
+        "detections",
+    }
     assert result["detection_model"] == DETECTOR_INFO
     assert result["classification_model"] == CLASSIFIER_INFO
-    assert result["error"] is None
     animal, human = result["detections"]
     assert set(animal) == {"detected_class", "confidence", "bbox", "classifications"}
     assert animal["detected_class"] == "animal"
@@ -88,30 +103,68 @@ def test_analyze_endpoint(client, tmp_path) -> None:
     assert human["classifications"] == []
 
 
-def test_analyze_endpoint_reports_unreadable_image(client, tmp_path) -> None:
-    """A missing image gets an error and no detections; the request still succeeds."""
-    good = str(write_two_colour_image(tmp_path / "good.png"))
-    missing = str(tmp_path / "missing.jpg")
+@pytest.mark.parametrize(
+    "image_path", ["image.png", "./images/image.png", "hd-zoo-01/a.png"]
+)
+def test_analyze_endpoint_reads_relative_paths_from_the_watch_folder(
+    client, served_images, image_path
+) -> None:
+    """Relative paths are accepted and echoed exactly as sent."""
+    target = served_images / image_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    write_two_colour_image(target)
 
-    response = client.post("/api/v1/analyze", json={"image_paths": [missing, good]})
+    response = client.post("/api/v1/analyze", json={"image_paths": [image_path]})
 
     assert response.status_code == 200
-    failed, analysed = response.json()["results"]
-    assert failed["image_path"] == missing
-    assert isinstance(failed["error"], str) and failed["error"]
-    assert failed["detections"] == []
-    assert analysed["error"] is None
+    (result,) = response.json()["results"]
+    assert result["image_path"] == image_path
+    assert len(result["detections"]) == 2
+
+
+def test_analyze_endpoint_leaves_out_unreadable_images(client, served_images) -> None:
+    """A missing image is left out of the results; the request still succeeds."""
+    write_two_colour_image(served_images / "good.png")
+
+    response = client.post(
+        "/api/v1/analyze", json={"image_paths": ["missing.jpg", "good.png"]}
+    )
+
+    assert response.status_code == 200
+    (analysed,) = response.json()["results"]
+    assert analysed["image_path"] == "good.png"
     assert len(analysed["detections"]) == 2
 
 
 @pytest.mark.parametrize(
-    "image_paths",
-    [["image.jpg"], ["./images/image.jpg"], ["/data/a.jpg", "relative/b.jpg"], [""], ["/data/a\u0000b.jpg"]],
+    "bad_path", ["/abs/a.png", "", "../outside.png", "good\u0000.png"]
 )
-def test_analyze_endpoint_rejects_relative_paths(client, image_paths) -> None:
-    """Every path must be absolute (and free of NUL bytes); otherwise the request is invalid (422)."""
-    response = client.post("/api/v1/analyze", json={"image_paths": image_paths})
-    assert response.status_code == 422
+def test_analyze_endpoint_skips_paths_it_may_not_read(
+    client, served_images, tmp_path, bad_path
+) -> None:
+    """An absolute (even existing), escaping, empty or NUL-containing path is not a 422: it is
+    left out and the rest of the batch is analysed."""
+    write_two_colour_image(served_images / "good.png")
+    absolute = str(write_two_colour_image(tmp_path / "elsewhere.png"))
+
+    response = client.post(
+        "/api/v1/analyze", json={"image_paths": [bad_path, absolute, "good.png"]}
+    )
+
+    assert response.status_code == 200
+    assert [r["image_path"] for r in response.json()["results"]] == ["good.png"]
+
+
+def test_analyze_endpoint_without_readable_images_gives_empty_results(
+    client, served_images
+) -> None:
+    """When nothing can be read the answer is still 200 with an empty list."""
+    response = client.post(
+        "/api/v1/analyze", json={"image_paths": ["missing.jpg", "/abs/a.png"]}
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"results": []}
 
 
 def test_analyze_endpoint_rejects_empty_list(client) -> None:
@@ -124,15 +177,21 @@ def test_analyze_endpoint_rejects_single_path(client) -> None:
     assert response.status_code == 422
 
 
-def test_analyze_uses_the_current_session(client, service_configs, tmp_path) -> None:
+def test_analyze_uses_the_current_session(
+    client, service_configs, served_images
+) -> None:
     """After a new session with a relabelling detector, /analyze runs the new models: the
     renamed `animal` boxes are no longer classified."""
     detector_config, _ = service_configs
-    image = str(write_two_colour_image(tmp_path / "image.png"))
+    image = write_two_colour_image(served_images / "image.png").name
     uploaded = config_values(detector_config) | {"label_map": {"animal": "critter"}}
 
-    assert client.post("/api/v1/session", json={"detector": uploaded}).status_code == 200
-    (result,) = client.post("/api/v1/analyze", json={"image_paths": [image]}).json()["results"]
+    assert (
+        client.post("/api/v1/session", json={"detector": uploaded}).status_code == 200
+    )
+    (result,) = client.post("/api/v1/analyze", json={"image_paths": [image]}).json()[
+        "results"
+    ]
 
     assert [d["detected_class"] for d in result["detections"]] == ["critter", "human"]
     assert all(d["classifications"] == [] for d in result["detections"])
@@ -141,7 +200,9 @@ def test_analyze_uses_the_current_session(client, service_configs, tmp_path) -> 
 # ------------------------------------------------------------------------------- session
 
 
-def test_get_session_builds_it_from_the_env_settings_once(client, service_configs) -> None:
+def test_get_session_builds_it_from_the_env_settings_once(
+    client, service_configs
+) -> None:
     """The first GET builds the session from the env settings; the next GET shows the same one."""
     detector_config, classifier_config = service_configs
 
@@ -167,12 +228,16 @@ def test_get_session_builds_it_from_the_env_settings_once(client, service_config
 
 
 @pytest.fixture
-def editable_configs(client, monkeypatch, service_configs, tmp_path) -> tuple[Path, Path]:
+def editable_configs(
+    client, monkeypatch, service_configs, tmp_path
+) -> tuple[Path, Path]:
     """Copies of the tiny-model configs that the env settings point to, so tests can edit them.
 
     Depends on `client`, so it always runs after `client` has set the env settings it overrides.
     """
-    copies = tuple(Path(shutil.copy(config, tmp_path / config.name)) for config in service_configs)
+    copies = tuple(
+        Path(shutil.copy(config, tmp_path / config.name)) for config in service_configs
+    )
     monkeypatch.setattr(settings, "DETECTOR_CONFIG", copies[0])
     monkeypatch.setattr(settings, "CLASSIFIER_CONFIG", copies[1])
     return copies
@@ -184,7 +249,9 @@ def _rename_model(config: Path, name: str) -> None:
     config.write_text(yaml.safe_dump(values), encoding="utf-8")
 
 
-def test_post_session_without_body_rebuilds_both_from_the_env_config_files(client, editable_configs) -> None:
+def test_post_session_without_body_rebuilds_both_from_the_env_config_files(
+    client, editable_configs
+) -> None:
     """POST without a body re-reads both env config files: edits since the last session show up."""
     detector_config, classifier_config = editable_configs
     client.get("/api/v1/session")
@@ -209,7 +276,9 @@ def test_post_session_with_uploaded_config_switches_that_model(
     _, env_classifier_config = editable_configs
     client.get("/api/v1/session")
     _rename_model(env_classifier_config, "edited-classifier")
-    uploaded = renamed_deployment(detector_config, tmp_path / "relabelled-detector", "relabelled-detector")
+    uploaded = renamed_deployment(
+        detector_config, tmp_path / "relabelled-detector", "relabelled-detector"
+    )
     uploaded["label_map"] = {"human": "person"}
 
     response = client.post("/api/v1/session", json={"detector": uploaded})
@@ -223,18 +292,26 @@ def test_post_session_with_uploaded_config_switches_that_model(
     assert classifier_card["info"]["name"] == "edited-classifier"
 
 
-def test_post_session_with_both_configs_needs_no_env(monkeypatch, service_configs) -> None:
+def test_post_session_with_both_configs_needs_no_env(
+    monkeypatch, service_configs
+) -> None:
     """With both configs uploaded, the env settings are not needed, even without a session yet."""
     client = _fresh_client(monkeypatch, None, None)
     detector_config, classifier_config = service_configs
 
     response = client.post(
         "/api/v1/session",
-        json={"detector": config_values(detector_config), "classifier": config_values(classifier_config)},
+        json={
+            "detector": config_values(detector_config),
+            "classifier": config_values(classifier_config),
+        },
     )
 
     assert response.status_code == 200
-    assert [card["source"] for card in response.json()["models"]] == ["request", "request"]
+    assert [card["source"] for card in response.json()["models"]] == [
+        "request",
+        "request",
+    ]
 
 
 def _hub_classifier_values(classifier_config: Path) -> dict:
@@ -260,7 +337,9 @@ def _install_pinned_bundle(cache: Path, classifier_config: Path) -> None:
     shutil.copytree(config_values(classifier_config)["bundle_path"], snapshot)
 
 
-def test_post_session_with_hub_config_loads_the_pinned_bundle(client, service_configs, offline_hub) -> None:
+def test_post_session_with_hub_config_loads_the_pinned_bundle(
+    client, service_configs, offline_hub
+) -> None:
     """The deployed model card names the graph in its pinned Hub bundle."""
     _, classifier_config = service_configs
     uploaded = _hub_classifier_values(classifier_config)
@@ -271,7 +350,10 @@ def test_post_session_with_hub_config_loads_the_pinned_bundle(client, service_co
     assert response.status_code == 200
     classifier_card = response.json()["models"][1]
     assert classifier_card["source"] == "request"
-    assert classifier_card["weights"] == f"hf:org/rodent-models/model.onnx@{uploaded['hf_revision']}"
+    assert (
+        classifier_card["weights"]
+        == f"hf:org/rodent-models/model.onnx@{uploaded['hf_revision']}"
+    )
 
 
 def _without(values: dict, key: str) -> dict:
@@ -326,13 +408,21 @@ def test_post_session_with_invalid_config_is_rejected_and_keeps_the_old_session(
     assert client.get("/api/v1/session").json() == old
 
 
-def test_post_session_with_gapped_classifier_taxonomy_is_rejected(client, service_configs, tmp_path) -> None:
+def test_post_session_with_gapped_classifier_taxonomy_is_rejected(
+    client, service_configs, tmp_path
+) -> None:
     """A classifier taxonomy with a gap (class_name and genus, nothing between) gives 422; the
     running session stays."""
     _, classifier_config = service_configs
     old = client.get("/api/v1/session").json()
-    gapped = [COLOUR_TAXA[0], {"class_name": "Mammalia", "genus": "Mus"}, COLOUR_TAXA[2]]
-    bundle = tiny_models.write_colour_classifier(tmp_path / "gapped", info=CLASSIFIER_INFO, classes=gapped)
+    gapped = [
+        COLOUR_TAXA[0],
+        {"class_name": "Mammalia", "genus": "Mus"},
+        COLOUR_TAXA[2],
+    ]
+    bundle = tiny_models.write_colour_classifier(
+        tmp_path / "gapped", info=CLASSIFIER_INFO, classes=gapped
+    )
     uploaded = config_values(classifier_config) | {"bundle_path": str(bundle)}
 
     response = client.post("/api/v1/session", json={"classifier": uploaded})
@@ -347,26 +437,34 @@ def test_post_session_with_unknown_role_is_rejected(client, service_configs) -> 
     detector_config, _ = service_configs
     old = client.get("/api/v1/session").json()
 
-    response = client.post("/api/v1/session", json={"detectr": config_values(detector_config)})
+    response = client.post(
+        "/api/v1/session", json={"detectr": config_values(detector_config)}
+    )
 
     assert response.status_code == 422
     assert client.get("/api/v1/session").json() == old
 
 
-def test_post_session_with_unset_env_for_an_omitted_role_is_rejected(client, service_configs, monkeypatch) -> None:
+def test_post_session_with_unset_env_for_an_omitted_role_is_rejected(
+    client, service_configs, monkeypatch
+) -> None:
     """A role without an uploaded config needs its env setting; otherwise 422 naming it."""
     detector_config, _ = service_configs
     old = client.get("/api/v1/session").json()
     monkeypatch.setattr(settings, "CLASSIFIER_CONFIG", None)
 
-    response = client.post("/api/v1/session", json={"detector": config_values(detector_config)})
+    response = client.post(
+        "/api/v1/session", json={"detector": config_values(detector_config)}
+    )
 
     assert response.status_code == 422
     assert "CLASSIFIER_CONFIG" in response.json()["detail"]
     assert client.get("/api/v1/session").json() == old
 
 
-def test_post_session_with_failing_hub_download_is_rejected(client, service_configs, offline_hub) -> None:
+def test_post_session_with_failing_hub_download_is_rejected(
+    client, service_configs, offline_hub
+) -> None:
     """A bundle that cannot be downloaded gives 502; the running session stays."""
     _, classifier_config = service_configs
     old = client.get("/api/v1/session").json()
@@ -380,7 +478,9 @@ def test_post_session_with_failing_hub_download_is_rejected(client, service_conf
 
 
 @pytest.mark.parametrize("variable", ["DETECTOR_CONFIG", "CLASSIFIER_CONFIG"])
-def test_get_session_without_env_setting_is_unavailable_until_set(client, monkeypatch, variable) -> None:
+def test_get_session_without_env_setting_is_unavailable_until_set(
+    client, monkeypatch, variable
+) -> None:
     """Without a session and an env setting, GET /session answers 503 naming the variable;
     once it is set, the next request builds the session."""
     configured = getattr(settings, variable)
@@ -394,10 +494,12 @@ def test_get_session_without_env_setting_is_unavailable_until_set(client, monkey
     assert client.get("/api/v1/session").status_code == 200
 
 
-def test_analyze_without_env_setting_is_unavailable(client, monkeypatch, tmp_path) -> None:
+def test_analyze_without_env_setting_is_unavailable(
+    client, monkeypatch, served_images
+) -> None:
     """/analyze needs the session, too: without a classifier setting it answers 503."""
     monkeypatch.setattr(settings, "CLASSIFIER_CONFIG", None)
-    image = str(write_two_colour_image(tmp_path / "image.png"))
+    image = write_two_colour_image(served_images / "image.png").name
 
     response = client.post("/api/v1/analyze", json={"image_paths": [image]})
 
@@ -423,12 +525,18 @@ def test_lazy_session_with_failing_hub_download_is_unavailable_until_it_works(
     assert client.get("/api/v1/session").status_code == 200
 
 
-def test_config_file_that_is_not_utf8_is_unavailable_or_rejected(client, service_configs, monkeypatch, tmp_path):
+def test_config_file_that_is_not_utf8_is_unavailable_or_rejected(
+    client, service_configs, monkeypatch, tmp_path
+):
     """A config file in another encoding (here Latin-1 with an umlaut) cannot be read: the lazy
     build answers 503, and POST without a body (re-reading env) answers 422."""
     detector_config, _ = service_configs
     latin1_config = tmp_path / "detector_latin1.yaml"
-    latin1_config.write_bytes(detector_config.read_text().replace("OnnxDetector", "ÓnnxDetector").encode("latin-1"))
+    latin1_config.write_bytes(
+        detector_config.read_text()
+        .replace("OnnxDetector", "ÓnnxDetector")
+        .encode("latin-1")
+    )
     monkeypatch.setattr(settings, "DETECTOR_CONFIG", latin1_config)
 
     lazy = client.get("/api/v1/session")
@@ -439,7 +547,9 @@ def test_config_file_that_is_not_utf8_is_unavailable_or_rejected(client, service
     assert rebuilt.status_code == 422
 
 
-def test_lazy_session_with_missing_config_file_is_unavailable(client, monkeypatch, tmp_path) -> None:
+def test_lazy_session_with_missing_config_file_is_unavailable(
+    client, monkeypatch, tmp_path
+) -> None:
     """A configured config file that does not exist makes the lazy build fail with 503."""
     monkeypatch.setattr(settings, "DETECTOR_CONFIG", tmp_path / "missing.yaml")
     response = client.get("/api/v1/session")
@@ -457,11 +567,13 @@ def test_speciesnet_baseline_classifies_a_rodent(monkeypatch) -> None:
     if os.environ.get("RUN_SPECIESNET_INTEGRATION") != "1":
         pytest.skip("Set RUN_SPECIESNET_INTEGRATION=1 to run real SpeciesNet inference")
     client = _fresh_client(
-        monkeypatch, CONFIGS_DIR / "speciesnet_detector.yaml", CONFIGS_DIR / "speciesnet_classifier.yaml"
+        monkeypatch,
+        CONFIGS_DIR / "speciesnet_detector.yaml",
+        CONFIGS_DIR / "speciesnet_classifier.yaml",
     )
-    rodent = str(Path(__file__).parent / "data" / "rodent.jpg")
+    monkeypatch.setattr(settings, "WATCH_FOLDER_DOCKER", Path(__file__).parent / "data")
 
-    response = client.post("/api/v1/analyze", json={"image_paths": [rodent]})
+    response = client.post("/api/v1/analyze", json={"image_paths": ["rodent.jpg"]})
 
     assert response.status_code == 200
     (result,) = response.json()["results"]

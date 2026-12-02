@@ -6,7 +6,9 @@ from ml_pipeline.models.model import ClassifierBase
 from ml_pipeline.schemas.analysis import Classification
 
 
-def classify_species(classifier: ClassifierBase, crop: Image.Image) -> list[Classification]:
+def classify_species(
+    classifier: ClassifierBase, crop: Image.Image
+) -> list[Classification]:
     """Classify the species of one detected animal.
 
     Args:
