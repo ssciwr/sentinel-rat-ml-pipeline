@@ -660,6 +660,8 @@ uv run pytest --cov=ml_pipeline --cov-report=term-missing
 uv run pytest --cov=ml_pipeline --cov-report=term-missing --cov-branch
 ```
 
+Check the layer contracts declared in `pyproject.toml` with `pre-commit run import-linter --all-files`.
+
 The YOLO tests download two small pretrained models into the pytest cache on first use. To include real SpeciesNet inference tests, run `RUN_SPECIESNET_INTEGRATION=1 uv run pytest`. The ONNX and service tests use tiny models generated locally (by the `onnx_bundles` fixture in `tests/conftest.py`), so they need no downloads.
 
 See [AGENTS.md](AGENTS.md) for the coding guidelines and the test-driven implementation and review workflow. [plan_model_handling.md](plan_model_handling.md) records the design decisions behind the model handling.

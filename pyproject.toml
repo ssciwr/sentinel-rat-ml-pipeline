@@ -9,8 +9,8 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 authors = [
-    { name="Harald Mack", email="ssc@iwr.uni-heidelberg.de" },
-    { name="Tuyen Le", email="ssc@iwr.uni-heidelberg.de" },
+    { name = "Harald Mack", email = "ssc@iwr.uni-heidelberg.de" },
+    { name = "Tuyen Le", email = "ssc@iwr.uni-heidelberg.de" },
 ]
 dependencies = [
     "fastapi>=0.111.0",
@@ -50,6 +50,43 @@ markers = [
     "speciesnet_integration: opt-in test using real SpeciesNet inference and model weights (set RUN_SPECIESNET_INTEGRATION=1)",
 ]
 
+[tool.importlinter]
+root_package = "ml_pipeline"
+
+# Architectural rules that are not to be broken without good reason
+## entry -> features -> core, and the features don't import each other
+[[tool.importlinter.contracts]]
+name = "layers"
+type = "layers"
+containers = ["ml_pipeline"]
+layers = [
+    "main : api : config : registry",
+    "analysis | session | backends",
+    "core",
+]
+exhaustive = true # a new top-level module must be given a layer
+
+[[tool.importlinter.contracts]]
+name = "backends are independent of each other"
+type = "independence"
+modules = [
+    "ml_pipeline.backends.yolo",
+    "ml_pipeline.backends.speciesnet",
+    "ml_pipeline.backends.onnx",
+]
+
+# keeps backends lazy: the registry names them only as strings
+[[tool.importlinter.contracts]]
+name = "nothing imports a backend directly"
+type = "forbidden"
+source_modules = [
+    "ml_pipeline.main",
+    "ml_pipeline.api",
+    "ml_pipeline.config",
+    "ml_pipeline.registry",
+]
+forbidden_modules = ["ml_pipeline.backends"]
+
 # opencv: ultralytics requires the GUI build `opencv-python`, speciesnet (-> yolov5 -> roboflow) the
 # `opencv-python-headless` build; both install the same `cv2` module. The override drops the GUI
 # build (it needs X11/GL system libraries and is never used: no windows on a server), so `cv2` is
@@ -58,9 +95,11 @@ markers = [
 [tool.uv]
 override-dependencies = ["opencv-python; sys_platform == 'never'"]
 constraint-dependencies = ["opencv-python-headless>=5.0,<5.1"]
-required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+required-environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
 
-# Inference runs on CPU only (no GPU on the server), so torch/torchvision come from the
+# Inference runs on CPU only (no GPU on the servers atm), so torch/torchvision come from the
 # CPU-only PyTorch index instead of PyPI, whose linux wheels pull in ~45 nvidia-* CUDA packages.
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }

@@ -19,3 +19,4 @@ env/
 build/
 .pytest_cache/
 .coverage
+.import_linter_cache/

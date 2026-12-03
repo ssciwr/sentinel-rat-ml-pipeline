@@ -13,6 +13,7 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 - Hugging Face Hub for downloading model weights and PyYAML for model configuration
 - uv for dependency management and Hatchling for packaging
 - pytest, pytest-cov, and Hypothesis for testing, coverage, and property-based testing
+- import-linter for enforcing the layer contracts
 - Docker for container builds
 
 ## Structure
@@ -44,6 +45,8 @@ Check both line and branch coverage:
 
 - Line coverage uses `uv run pytest --cov=ml_pipeline --cov-report=term-missing`.
 - Branch coverage uses `uv run pytest --cov=ml_pipeline --cov-report=term-missing --cov-branch`.
+
+Check the layer contracts with `pre-commit run import-linter --all-files`.
 
 The YOLO tests download small pretrained weights on first use. To include real SpeciesNet inference tests, run `RUN_SPECIESNET_INTEGRATION=1 uv run --extra dev pytest`.
 
