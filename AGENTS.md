@@ -50,6 +50,8 @@ Check the layer contracts with `pre-commit run import-linter --all-files`.
 
 The YOLO tests download small pretrained weights on first use. To include real SpeciesNet inference tests, run `RUN_SPECIESNET_INTEGRATION=1 uv run --extra dev pytest`.
 
+The end-to-end tests of the Docker image (`tests/e2e/`) run with `RUN_E2E=1 uv run --extra dev pytest tests/e2e`.
+
 ## Restrictions
 
 - do not commit anything to git unless told so explicitly

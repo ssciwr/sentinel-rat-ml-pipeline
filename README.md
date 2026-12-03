@@ -692,6 +692,8 @@ Check the layer contracts declared in `pyproject.toml` with `pre-commit run impo
 
 The YOLO tests download two small pretrained models into the pytest cache on first use. To include real SpeciesNet inference tests, run `RUN_SPECIESNET_INTEGRATION=1 uv run pytest`. The session, service and API tests use the tiny models of a test-only backend (`tests/support/tiny_models.py`), so apart from the test of a failing Hub download, which uses the YOLO weights, they need no downloads. The ONNX tests use tiny bundles generated locally (by the `onnx_bundles` fixture in `tests/conftest.py`).
 
+The end-to-end tests in `tests/e2e/` build the Docker image, run it and drive the service over HTTP: `RUN_E2E=1 uv run pytest tests/e2e`. They need Docker and are skipped without `RUN_E2E=1`. The first run downloads about 1 GB of models into the volume `sentinel-rat-e2e-models`, which is kept for later runs, as is the image `sentinel-rat-ml-pipeline:e2e`. The stock YOLO weights are downloaded into the container on every run (not into the volume), so the YOLO tests need network access each time.
+
 See [AGENTS.md](AGENTS.md) for the coding guidelines and the test-driven implementation and review workflow.
 
 ### Modules

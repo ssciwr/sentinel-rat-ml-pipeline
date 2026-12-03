@@ -53,6 +53,7 @@ packages = ["src/ml_pipeline"]
 testpaths = ["tests"]
 markers = [
     "speciesnet_integration: opt-in test using real SpeciesNet inference and model weights (set RUN_SPECIESNET_INTEGRATION=1)",
+    "e2e: opt-in end-to-end test of the built Docker image over HTTP (set RUN_E2E=1)",
 ]
 
 [tool.importlinter]
