@@ -20,3 +20,12 @@ build/
 .pytest_cache/
 .coverage
 .import_linter_cache/
+
+# agent config dirs
+.claude
+.codex
+.pi
+.agents
+
+# planning
+planning/
