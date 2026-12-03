@@ -7,30 +7,42 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 - Python 3.13 or later
 - FastAPI and Uvicorn for the HTTP service
 - Pydantic and pydantic-settings for schemas and settings
+- PyTorch for inference
+- PyYAML for model configuration
 - uv for dependency management and Hatchling for packaging
-- pytest and pytest-cov for testing and coverage
+- pytest, pytest-cov, and Hypothesis for testing, coverage, and property-based testing
+- import-linter for enforcing the layer contracts
 - Docker for container builds
 
 ## Structure
 
 - `src/ml_pipeline/` contains the application and service entry point in `main.py`.
 - `src/ml_pipeline/api/` contains the FastAPI routes.
-- `src/ml_pipeline/services/` contains the (simulated) detection, classification, analysis and image services.
-- `src/ml_pipeline/schemas/` contains the request and response schemas.
-- `tests/` contains the tests. Shared fixtures live in `tests/conftest.py`.
+- `src/ml_pipeline/backends/` is the package of the detector and classifier implementations, and `src/ml_pipeline/registry.py` the table of model types. No model backend is registered yet.
+- `src/ml_pipeline/analysis/` contains the analysis pipeline (detect, crop, classify), image loading and the `/analyze` response schemas.
+- `src/ml_pipeline/core/` contains shared types (including the validated `Taxonomy`), the detector and classifier abstractions, the model config bases and config file reading, model types, the input image check and model weights.
+- `tests/` contains unit, property-based, and integration tests. Shared fixtures live in `tests/conftest.py`; the helper classes and strategies behind them live in `tests/support/`. The test-only fake backend lives in `tests/support/tiny_models.py`.
 - `pyproject.toml` defines project metadata and dependencies.
-- `Dockerfile` builds the container from `requirements.txt`.
+- `Dockerfile` builds the container, installing the runtime dependencies declared in `pyproject.toml`.
 
 ## Usage
 
 From the repository root, set up the development environment with `uv sync --extra dev`.
 
-Start the service with `uv run python -m ml_pipeline.main`.
+Start the service:
+
+```bash
+uv run python -m ml_pipeline.main
+```
+
+No model backend is registered yet, so the service starts, but `/analyze` cannot build models.
 
 Check both line and branch coverage:
 
 - Line coverage uses `uv run pytest --cov=ml_pipeline --cov-report=term-missing`.
 - Branch coverage uses `uv run pytest --cov=ml_pipeline --cov-report=term-missing --cov-branch`.
+
+Check the layer contracts with `pre-commit run import-linter --all-files`.
 
 ## Restrictions
 
