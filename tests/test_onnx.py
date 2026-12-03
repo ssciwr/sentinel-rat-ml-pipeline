@@ -14,7 +14,7 @@ import pytest
 from huggingface_hub import constants as hub_constants
 from hypothesis import given
 from hypothesis import strategies as st
-from onnx import TensorProto, helper
+from onnx import TensorProto, helper, numpy_helper
 from PIL import Image
 from pydantic import ValidationError
 
@@ -478,6 +478,298 @@ def test_invalid_onnx_graph_is_a_config_error(
     (mutable_classifier_bundle / "model.onnx").write_bytes(content)
     with pytest.raises(ValueError):
         model_kit.build(onnx_config(mutable_classifier_bundle, "classifier"))
+
+
+# ------------------------------------------------------------------------- graph checks
+
+# input and output shape of the graph written by `_write_zero_detector`
+GRAPH_SHAPES = {"input": [1, 3, 2, 2], "output": [1, 2, 6]}
+
+
+def _write_zero_detector(
+    directory: Path,
+    onnx_bundles,
+    info: dict[str, str],
+    output_shape: list[int] = GRAPH_SHAPES["output"],
+) -> Path:
+    """A valid detector bundle whose graph ignores the image and returns only padding rows."""
+    return onnx_bundles.write_constant_bundle(
+        directory,
+        role="detector",
+        info=info,
+        classes=DETECTOR_LABELS,
+        output=np.zeros(output_shape),
+    )
+
+
+@pytest.fixture
+def mutable_detector_bundle(tmp_path: Path, model_kit, onnx_bundles) -> Path:
+    """Give each test its own valid detector bundle to break."""
+    return _write_zero_detector(tmp_path / "detector", onnx_bundles, model_kit.INFO)
+
+
+def _use_custom_domain(model: onnx.ModelProto) -> None:
+    """Move the graph's operator to a domain outside standard ONNX."""
+    model.graph.node[0].domain = "com.example"
+
+
+def _use_overload(model: onnx.ModelProto) -> None:
+    """Select an overload of the graph's operator."""
+    model.graph.node[0].overload = "special"
+
+
+def _hide_custom_operator_in_a_subgraph(model: onnx.ModelProto) -> None:
+    """Add a node whose subgraph attribute holds a custom-domain operator."""
+    branch = helper.make_graph(
+        [helper.make_node("Hidden", [], ["hidden"], domain="com.example")],
+        "branch",
+        [],
+        [helper.make_tensor_value_info("hidden", TensorProto.FLOAT, [1])],
+    )
+    model.graph.node.append(
+        helper.make_node(
+            "If", ["condition"], ["unused"], then_branch=branch, else_branch=branch
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [_use_custom_domain, _use_overload, _hide_custom_operator_in_a_subgraph],
+    ids=["custom_domain", "overload", "nested_in_subgraph"],
+)
+def test_onnx_graph_with_a_non_standard_operator_is_rejected(
+    mutable_detector_bundle, edit, model_kit, onnx_bundles, onnx_config
+):
+    """Only plain standard operators are served, also inside subgraphs."""
+    onnx_bundles.edit_graph(mutable_detector_bundle, edit)
+    with pytest.raises(ValueError, match="custom ONNX operator"):
+        model_kit.build(onnx_config(mutable_detector_bundle, "detector"))
+
+
+def test_onnx_graph_with_model_local_functions_is_rejected(
+    mutable_detector_bundle, model_kit, onnx_bundles, onnx_config
+):
+    """A graph cannot bring its own operator definitions."""
+    function = helper.make_function(
+        "local",
+        "Same",
+        ["x"],
+        ["y"],
+        [helper.make_node("Identity", ["x"], ["y"])],
+        [helper.make_opsetid("", 18)],
+    )
+    onnx_bundles.edit_graph(
+        mutable_detector_bundle, lambda model: model.functions.append(function)
+    )
+    with pytest.raises(ValueError, match="model-local ONNX functions"):
+        model_kit.build(onnx_config(mutable_detector_bundle, "detector"))
+
+
+def test_onnx_graph_failing_the_checker_is_an_invalid_graph(
+    mutable_detector_bundle, model_kit, onnx_bundles, onnx_config
+):
+    """A well-formed file describing an inconsistent graph is rejected."""
+
+    def read_an_undefined_value(model: onnx.ModelProto) -> None:
+        model.graph.node[0].input[0] = "undefined"
+
+    onnx_bundles.edit_graph(mutable_detector_bundle, read_an_undefined_value)
+    with pytest.raises(ValueError, match="invalid ONNX graph"):
+        model_kit.build(onnx_config(mutable_detector_bundle, "detector"))
+
+
+def _remove_input(model: onnx.ModelProto) -> None:
+    """Leave the graph without an input (the constant graph does not read it)."""
+    del model.graph.input[:]
+
+
+def _add_input(model: onnx.ModelProto) -> None:
+    """Declare a second graph input."""
+    model.graph.input.append(
+        helper.make_tensor_value_info("extra", TensorProto.FLOAT, [1])
+    )
+
+
+def _rename_input(model: onnx.ModelProto) -> None:
+    """Name the graph input differently from the manifest."""
+    model.graph.input[0].name = "pixels"
+
+
+def _remove_output(model: onnx.ModelProto) -> None:
+    """Leave the graph without an output."""
+    del model.graph.output[:]
+
+
+def _add_output(model: onnx.ModelProto) -> None:
+    """Declare a second graph output."""
+    model.graph.node.append(helper.make_node("Identity", ["output0"], ["extra"]))
+    extra = model.graph.output.add()
+    extra.CopyFrom(model.graph.output[0])
+    extra.name = "extra"
+
+
+def _rename_output(model: onnx.ModelProto) -> None:
+    """Name the graph output differently from the manifest."""
+    model.graph.node[0].output[0] = "scores"
+    model.graph.output[0].name = "scores"
+
+
+@pytest.mark.parametrize(
+    ("kind", "edit"),
+    [
+        ("input", _remove_input),
+        ("input", _add_input),
+        ("input", _rename_input),
+        ("output", _remove_output),
+        ("output", _add_output),
+        ("output", _rename_output),
+    ],
+    ids=[
+        "no_input",
+        "extra_input",
+        "renamed_input",
+        "no_output",
+        "extra_output",
+        "renamed_output",
+    ],
+)
+def test_onnx_graph_tensors_must_be_the_ones_named_by_the_manifest(
+    mutable_detector_bundle, kind, edit, model_kit, onnx_bundles, onnx_config
+):
+    """The graph has exactly one input and one output, named as the manifest says."""
+    onnx_bundles.edit_graph(mutable_detector_bundle, edit)
+    with pytest.raises(ValueError, match=f"must have one {kind} tensor named"):
+        model_kit.build(onnx_config(mutable_detector_bundle, "detector"))
+
+
+def _make_input_double(model: onnx.ModelProto) -> None:
+    """Declare a float64 graph input."""
+    model.graph.input[0].type.tensor_type.elem_type = TensorProto.DOUBLE
+
+
+def _make_output_double(model: onnx.ModelProto) -> None:
+    """Produce and declare a float64 graph output."""
+    (constant,) = model.graph.initializer
+    values = numpy_helper.to_array(constant).astype(np.float64)
+    constant.CopyFrom(numpy_helper.from_array(values, name=constant.name))
+    model.graph.output[0].type.tensor_type.elem_type = TensorProto.DOUBLE
+
+
+@pytest.mark.parametrize(
+    ("kind", "edit"),
+    [("input", _make_input_double), ("output", _make_output_double)],
+    ids=["input", "output"],
+)
+def test_onnx_graph_tensor_that_is_not_float32_is_rejected(
+    mutable_detector_bundle, kind, edit, model_kit, onnx_bundles, onnx_config
+):
+    """Both graph tensors must have the element type declared by the manifest."""
+    onnx_bundles.edit_graph(mutable_detector_bundle, edit)
+    with pytest.raises(ValueError, match=f"ONNX {kind} dtype"):
+        model_kit.build(onnx_config(mutable_detector_bundle, "detector"))
+
+
+@st.composite
+def mismatched_graph_shapes(draw) -> tuple[str, list[int]]:
+    """A graph tensor and a shape for it that differs from the manifest in rank (an axis
+    dropped or added) or in the size of one dimension."""
+    kind = draw(st.sampled_from(sorted(GRAPH_SHAPES)))
+    shape = list(GRAPH_SHAPES[kind])
+    sizes = st.integers(min_value=1, max_value=8)
+    change = draw(st.sampled_from(["drop_axis", "add_axis", "resize_axis"]))
+    if change == "drop_axis":
+        del shape[draw(st.integers(0, len(shape) - 1))]
+    elif change == "add_axis":
+        shape.insert(draw(st.integers(0, len(shape))), draw(sizes))
+    elif change == "resize_axis":
+        axis = draw(st.integers(0, len(shape) - 1))
+        shape[axis] = draw(sizes.filter(lambda size: size != shape[axis]))
+    return kind, shape
+
+
+def _declare_input_shape(model: onnx.ModelProto, shape: list[int]) -> None:
+    """Replace the declared shape of the graph input."""
+    model.graph.input[0].CopyFrom(
+        helper.make_tensor_value_info("images", TensorProto.FLOAT, shape)
+    )
+
+
+@PROPERTY_SETTINGS
+@given(case=mismatched_graph_shapes())
+def test_onnx_graph_shape_differing_from_the_manifest_is_rejected(
+    tmp_path_factory, case, model_kit, onnx_bundles, onnx_config
+):
+    """Rank and fixed dimensions of both graph tensors must be those of the manifest."""
+    kind, shape = case
+    directory = tmp_path_factory.mktemp("shape") / "detector"
+    if kind == "input":
+        bundle = _write_zero_detector(directory, onnx_bundles, model_kit.INFO)
+        onnx_bundles.edit_graph(
+            bundle, lambda model: _declare_input_shape(model, shape)
+        )
+    elif kind == "output":
+        # the constant graph really has this shape; only the manifest keeps the original
+        bundle = _write_zero_detector(directory, onnx_bundles, model_kit.INFO, shape)
+        manifest = read_config(bundle / "config.yaml")
+        onnx_bundles.edit_manifest(
+            bundle, output=manifest["output"] | {"shape": GRAPH_SHAPES["output"]}
+        )
+    with pytest.raises(ValueError, match=f"ONNX {kind} shape"):
+        model_kit.build(onnx_config(bundle, "detector"))
+
+
+def test_onnx_graph_the_runtime_cannot_load_is_a_config_error(
+    mutable_detector_bundle, model_kit, onnx_bundles, onnx_config
+):
+    """A graph passing all checks but refused by ONNX Runtime (here: it adds constants of
+    incompatible shapes, which only shape inference notices) is a ValueError."""
+
+    def add_incompatible_constants(model: onnx.ModelProto) -> None:
+        model.graph.initializer.append(
+            helper.make_tensor("five", TensorProto.FLOAT, [5], [0.0] * 5)
+        )
+        model.graph.node[0].CopyFrom(
+            helper.make_node("Add", ["fixed_output", "five"], ["output0"])
+        )
+
+    onnx_bundles.edit_graph(mutable_detector_bundle, add_incompatible_constants)
+    with pytest.raises(ValueError, match="ONNX Runtime cannot load"):
+        model_kit.build(onnx_config(mutable_detector_bundle, "detector"))
+
+
+def test_failing_onnx_inference_raises_value_error(
+    tmp_path, model_kit, onnx_bundles, onnx_config
+):
+    """An error inside the graph, for some images only, surfaces as a ValueError."""
+    # the sum of the pixels indexes a table of one entry: only a black image stays inside
+    nodes = [
+        helper.make_node("ReduceSum", ["images"], ["total"], keepdims=0),
+        helper.make_node("Cast", ["total"], ["position"], to=TensorProto.INT64),
+        helper.make_node("Unsqueeze", ["position", "first_axis"], ["positions"]),
+        helper.make_node("Gather", ["table", "positions"], ["output0"], axis=0),
+    ]
+    initializers = [
+        helper.make_tensor("first_axis", TensorProto.INT64, [1], [0]),
+        helper.make_tensor("table", TensorProto.FLOAT, [1, 1, 6], [0.0] * 6),
+    ]
+    bundle = onnx_bundles.write_bundle(
+        tmp_path / "detector",
+        role="detector",
+        info=model_kit.INFO,
+        classes=DETECTOR_LABELS,
+        nodes=nodes,
+        initializers=initializers,
+        output_shape=[1, 1, 6],
+    )
+    model = model_kit.build(onnx_config(bundle, "detector"))
+    assert model.predict(Image.new("RGB", (2, 2), (0, 0, 0))) == []
+
+    with pytest.raises(ValueError, match="ONNX inference failed"):
+        model.predict(Image.new("RGB", (2, 2), (255, 255, 255)))
+
+
+# -------------------------------------------------------------------------- bundle sources
 
 
 @pytest.mark.parametrize("model_type", ["OnnxDetector", "OnnxClassifier"])

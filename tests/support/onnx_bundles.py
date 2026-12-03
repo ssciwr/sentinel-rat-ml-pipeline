@@ -1,5 +1,6 @@
 """Writers and editors of small ONNX bundles."""
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -166,6 +167,21 @@ class OnnxBundles:
             "bundle_path": str(bundle),
             "conf_limit": conf_limit,
         }
+
+    @staticmethod
+    def edit_graph(bundle: Path, edit: Callable[[onnx.ModelProto], object]) -> None:
+        """Change a fixture's graph in place, also into one the ONNX checker would reject.
+
+        Args:
+            bundle: Bundle directory.
+            edit: Changes the loaded model.
+        """
+        manifest = yaml.safe_load((bundle / "config.yaml").read_text(encoding="utf-8"))
+        path = bundle / manifest["model_file"]
+        model = onnx.load(path)
+        edit(model)
+        # saving does not check the model
+        onnx.save_model(model, path)
 
     @staticmethod
     def edit_manifest(bundle: Path, **updates) -> None:
