@@ -32,3 +32,6 @@ build/
 
 # planning
 planning/
+
+# model weights
+models/
