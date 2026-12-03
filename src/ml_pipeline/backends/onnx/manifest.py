@@ -19,6 +19,9 @@ from pydantic import (
 from ml_pipeline.core.config import NonEmptyStr
 from ml_pipeline.core.types import ModelInfo, Taxonomy
 
+# the units of a detector's box corners, shared with the detector that converts them
+BoxCoordinates = Literal["relative", "input_pixels"]
+
 
 class _ManifestRecord(BaseModel):
     """Strict record shared by the manifest and its nested nodes."""
@@ -43,9 +46,13 @@ class TensorSpec(_ManifestRecord):
 
 
 class _OutputSpec(TensorSpec):
-    """Version 1 expects probabilities in the model output."""
+    """Version 1 expects probabilities in the model output. A detector also declares the units
+    of its box corners."""
 
     score_semantics: Literal["probabilities"]
+    # no default for detectors, as guessing the units would silently misplace boxes; optional
+    # here only because the manifest validator ties the key to the role
+    box_coordinates: BoxCoordinates | None = None
 
 
 class TransformSpec(_ManifestRecord):
@@ -135,6 +142,8 @@ class Manifest(_ManifestRecord):
                 raise ValueError(
                     "classifier classes must be taxonomy entries in output order"
                 )
+            if self.output.box_coordinates is not None:
+                raise ValueError("output.box_coordinates is only allowed for detectors")
             if (
                 len(output) != 2
                 or output[0] not in (1, None)
@@ -148,6 +157,8 @@ class Manifest(_ManifestRecord):
                 raise ValueError(
                     "detector classes must be label strings in output order"
                 )
+            if self.output.box_coordinates is None:
+                raise ValueError("output.box_coordinates is required for detectors")
             if len(output) != 3 or output[0] not in (1, None) or output[2] != 6:
                 raise ValueError("detector output shape must be [1 or null, K, 6]")
         return self

@@ -391,7 +391,7 @@ conf_limit: 0.25
 | `model_file` | string | Path of the graph relative to the bundle root: a POSIX path to a `.onnx` file, not absolute, without `..`. |
 | `opsets` | mapping `{ai.onnx: <int>}` | Must equal the opset imports of the graph exactly. |
 | `input` | mapping `name`, `dtype`, `shape` | The graph's single input. `dtype` is `float32`; `shape` is `[1 or null, 3, H, W]`. Use `null` for a dynamic dimension. |
-| `output` | mapping `name`, `dtype`, `shape`, `score_semantics` | The graph's single output. `dtype` is `float32`, `score_semantics` is `probabilities`. The shape depends on the role (below). |
+| `output` | mapping `name`, `dtype`, `shape`, `score_semantics`, detector only: `box_coordinates` | The graph's single output. `dtype` is `float32`, `score_semantics` is `probabilities`. `box_coordinates` is `relative` or `input_pixels` (see *Detector* below); it is required for detectors, without a default, and not allowed for classifiers. The shape depends on the role (below). |
 | `classes` | non-empty list | Classifier: taxonomy entries in output order. Detector: label strings, indexed by the class column of the output. |
 | `preprocessing` | non-empty list | Ordered torchvision v2 transforms. Each entry has a `name` (matched ignoring case and underscores, so `to_dtype` is `ToDtype`) and optional positional `args` and named `kwargs`. |
 
@@ -433,8 +433,10 @@ preprocessing:
 
 *Detector.* `classes` is a list of distinct, non-empty label strings. The output shape is `[1 or null, K, 6]`. The graph returns decoded rows `(x1, y1, x2, y2, score, class_index)` in float32:
 
-- Corners are normalized to the original image, so the preprocessing and the graph must preserve or account for its geometry. They lie between 0 and 1, with `x1 <= x2` and `y1 <= y2`.
-- Scores lie between 0 and 1. Rows with score 0 are padding.
+- `output.box_coordinates` names the units of the corners. In both, `x1 <= x2` and `y1 <= y2`, and NaN is an error.
+  - `relative`: corners are relative to the original image, so the preprocessing and the graph must preserve or account for its geometry. They must lie between 0 and 1; a corner outside this range is an error.
+  - `input_pixels`: corners are pixels of the tensor fed to the graph, as Ultralytics ONNX exports return them. The service divides x by the width and y by the height of that tensor and clips the result to [0, 1], since raw exports may place a corner just outside the input. The order of the corners is checked before clipping. The preprocessing must not crop, pad or flip the image, as the service does not undo this.
+- Scores lie between 0 and 1. Rows with score 0 are padding. Corners and class indices are only checked in rows that are not padding and reach `conf_limit`.
 - `class_index` is an integer index into `classes`.
 - The service filters rows by `conf_limit`, ranks them by score, and applies the deployment's optional `label_map`.
 
@@ -452,6 +454,7 @@ output:
   dtype: float32
   shape: [1, null, 6]
   score_semantics: probabilities
+  box_coordinates: input_pixels   # or relative
 classes: [animal, human, vehicle]
 preprocessing:
   - name: PILToTensor
