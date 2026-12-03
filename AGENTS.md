@@ -26,12 +26,12 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 - `src/ml_pipeline/core/` contains shared types (including the validated `Taxonomy`), the detector and classifier abstractions, the model config bases and config file reading, model types, torchvision transforms, model weights, errors, Hugging Face Hub download and taxonomy rollup.
 - `configs/` contains baseline SpeciesNet detector and classifier YAML configs.
 - `tests/` contains unit, property-based, and integration tests. Shared fixtures live in `tests/conftest.py`; the helper classes and strategies behind them live in `tests/support/`.
-- `pyproject.toml` and `uv.lock` define project metadata and locked dependencies.
-- `Dockerfile` builds the container using runtime dependencies exported from `uv.lock` to `requirements.txt`.
+- `pyproject.toml` defines project metadata and dependencies.
+- `Dockerfile` builds the container, installing the runtime dependencies declared in `pyproject.toml`.
 
 ## Usage
 
-From the repository root, set up the development environment with `uv sync --locked --extra dev`.
+From the repository root, set up the development environment with `uv sync --extra dev`.
 
 Start the service with the baseline model configs:
 
