@@ -7,7 +7,7 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 - Python 3.13 or later
 - FastAPI and Uvicorn for the HTTP service
 - Pydantic and pydantic-settings for schemas and settings
-- PyTorch for inference
+- PyTorch for inference and torchvision v2 transforms for preprocessing pipelines
 - SpeciesNet for detection and classification
 - PyYAML for model configuration
 - uv for dependency management and Hatchling for packaging
@@ -22,7 +22,7 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 - `src/ml_pipeline/backends/` contains the detector and classifier implementations (SpeciesNet), and `src/ml_pipeline/registry.py` the table of model types.
 - `src/ml_pipeline/analysis/` contains the analysis pipeline (detect, crop, classify), image loading and the `/analyze` response schemas.
 - `src/ml_pipeline/session/` contains the session of running models, its config sources and the session response schemas.
-- `src/ml_pipeline/core/` contains shared types (including the validated `Taxonomy`), the detector and classifier abstractions, the model config bases and config file reading, model types, the input image check, model weights and taxonomy rollup.
+- `src/ml_pipeline/core/` contains shared types (including the validated `Taxonomy`), the detector and classifier abstractions, the model config bases and config file reading, model types, the input image check, torchvision transforms, model weights and taxonomy rollup.
 - `configs/` contains baseline SpeciesNet detector and classifier YAML configs.
 - `tests/` contains unit, property-based, and integration tests. Shared fixtures live in `tests/conftest.py`; the helper classes and strategies behind them live in `tests/support/`. The test-only fake backend lives in `tests/support/tiny_models.py`.
 - `pyproject.toml` defines project metadata and dependencies.
