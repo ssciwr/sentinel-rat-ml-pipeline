@@ -1,0 +1,58 @@
+"""The classifier abstraction: taxonomy-carrying classifications above a confidence limit."""
+
+from abc import ABC, abstractmethod
+
+import torch
+from PIL import Image
+
+from ml_pipeline.core.image_check import require_rgb_image
+from ml_pipeline.core.types import Classification, ModelMeta, Taxonomy
+
+
+class Classifier(ABC):
+    """A model that assigns one image to taxa.
+
+    Subclasses implement `_probabilities`: preprocessing and inference into one probability
+    vector.
+
+    Args:
+        meta: Name, confidence limit, weights and card of the model.
+        classes: One taxon per model output index, in order.
+
+    Attributes:
+        meta: The model's metadata.
+        classes: The taxon of each model output index (a list).
+    """
+
+    def __init__(self, *, meta: ModelMeta, classes: Taxonomy):
+        self.meta = meta
+        self.classes = classes.root
+
+    def predict(self, image: Image.Image) -> list[Classification]:
+        """Classify one image.
+
+        Args:
+            image: An RGB PIL image.
+
+        Returns:
+            The classifications of the classes with probability >= `meta.conf_limit`, in
+            descending order of confidence. Empty if no class reaches the limit.
+
+        Raises:
+            TypeError: `image` is not a PIL image, or the backend cannot take the preprocessed
+                input.
+            ValueError: `image` is not RGB, or the backend's output breaks its contract.
+        """
+        require_rgb_image(image)
+        probabilities = self._probabilities(image)
+        kept = torch.nonzero(probabilities >= self.meta.conf_limit).flatten()
+        # stable sort: equal probabilities keep the class order, so results are deterministic
+        kept = kept[torch.argsort(probabilities[kept], descending=True, stable=True)]
+        return [
+            Classification(**self.classes[index].model_dump(), confidence=confidence)
+            for index, confidence in zip(kept.tolist(), probabilities[kept].tolist())
+        ]
+
+    @abstractmethod
+    def _probabilities(self, image: Image.Image) -> torch.Tensor:
+        """Run the model on one checked RGB image; return its `[C]` CPU probability vector."""

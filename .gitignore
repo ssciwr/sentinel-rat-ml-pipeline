@@ -14,8 +14,21 @@ env/
 .vscode/
 .idea/
 
+# uv creates it on every sync; dependencies are declared in pyproject.toml only
+uv.lock
+
 # Build and test artifacts
 *.egg-info/
 build/
 .pytest_cache/
 .coverage
+.import_linter_cache/
+
+# agent config dirs
+.claude
+.codex
+.pi
+.agents
+
+# planning
+planning/
