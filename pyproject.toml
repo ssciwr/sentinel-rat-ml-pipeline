@@ -17,12 +17,16 @@ dependencies = [
     "uvicorn[standard]>=0.30.0",
     "pydantic>=2.7.0",
     "pydantic-settings>=2.3.0",
+    "torch>=2.15.0",
+    "torchvision>=0.29.2",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
     "pytest-cov>=5.0.0",
+    "hypothesis>=6.100",
     "httpx2>=2.13.1",  # required by fastapi.testclient
 ]
 
@@ -36,3 +40,20 @@ packages = ["src/ml_pipeline"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# required-environments makes `uv lock` fail early if linux x86_64 (CI, server) loses wheels.
+[tool.uv]
+required-environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+
+# Inference runs on CPU only (no GPU on the servers atm), so torch/torchvision come from the
+# CPU-only PyTorch index instead of PyPI, whose linux wheels pull in ~45 nvidia-* CUDA packages.
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
