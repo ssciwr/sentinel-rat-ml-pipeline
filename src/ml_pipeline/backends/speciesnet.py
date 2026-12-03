@@ -1,0 +1,257 @@
+"""The SpeciesNet backend: its detector and crop classifier components."""
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, ClassVar, Literal, Self
+
+import torch
+from PIL import Image
+from pydantic import field_validator
+from speciesnet.classifier import SpeciesNetClassifier
+from speciesnet.detector import SpeciesNetDetector
+from speciesnet.utils import BBox
+
+from ml_pipeline.core.classifier import Classifier
+from ml_pipeline.core.config import (
+    ClassifierConfig,
+    DetectorConfig,
+    ModelConfig,
+)
+from ml_pipeline.core.detector import Detector
+from ml_pipeline.core.types import DEVICE, ModelMeta, Taxon, Taxonomy
+from ml_pipeline.core.weights import WeightsFileConfig, make_meta
+
+# The SDK's predict only echoes its filepath into the result; models never see paths.
+SDK_FILEPATH_PLACEHOLDER = "<in-memory image>"
+
+
+def _construct_sdk(sdk_class: type, weights: str | Path, **kwargs) -> Any:
+    """Construct an SDK component for a model folder or id.
+
+    Callers pass the SDK class they look up at call time, so tests can replace it.
+
+    Raises:
+        ValueError: A local model folder's info.json lacks an entry.
+    """
+    try:
+        return sdk_class(str(weights), **kwargs)
+    except KeyError as error:
+        # anticipated: a local model folder whose info.json lacks an entry
+        raise ValueError(
+            f"SpeciesNet model {weights}: info.json lacks {error}"
+        ) from error
+
+
+class SpeciesnetDetectorConfig(WeightsFileConfig, DetectorConfig):
+    """Config of a `SpeciesnetDetector`.
+
+    Attributes:
+        info: Name, version and description of the model.
+        model_path: Local SpeciesNet model folder (with `info.json`), a `kaggle:` id or an
+            `hf:` id; the SDK downloads and caches remote models. Defaults to v4.0.3b.
+    """
+
+    DEFAULT_MODEL_PATH: ClassVar[str] = "kaggle:google/speciesnet/pyTorch/v4.0.3b/1"
+    MIN_CONF_LIMIT: ClassVar[float] = 0.01  # the SDK's fixed DETECTION_THRESHOLD
+
+    type: Literal["SpeciesnetDetector"]
+    model_path: str | Path = DEFAULT_MODEL_PATH
+
+    @field_validator("conf_limit")
+    @classmethod
+    def _require_sdk_floor(cls, conf_limit: float) -> float:
+        """A lower limit would silently have no effect."""
+        if conf_limit < cls.MIN_CONF_LIMIT:
+            raise ValueError(
+                f"SpeciesNet drops boxes below {cls.MIN_CONF_LIMIT}; conf_limit must be >= that"
+            )
+        return conf_limit
+
+
+class SpeciesnetClassifierConfig(WeightsFileConfig, ClassifierConfig):
+    """Config of a `SpeciesnetClassifier`.
+
+    Attributes:
+        info: Name, version and description of the model.
+        model_path: Local SpeciesNet model folder (with `info.json`), a `kaggle:` id or an
+            `hf:` id; the SDK downloads and caches remote models. Defaults to v4.0.3a.
+    """
+
+    DEFAULT_MODEL_PATH: ClassVar[str] = "kaggle:google/speciesnet/pyTorch/v4.0.3a/1"
+
+    type: Literal["SpeciesnetClassifier"]
+    model_path: str | Path = DEFAULT_MODEL_PATH
+
+
+class SpeciesnetDetector(Detector):
+    """SpeciesNet's detector component (MegaDetector), returning all boxes with their SDK label.
+
+    Labels are `animal`, `human` and `vehicle`. SpeciesNet preprocesses images itself
+    (letterbox to 1280). The SDK drops boxes below 0.01, so `conf_limit` must be >= 0.01 (checked
+    by `SpeciesnetDetectorConfig`).
+
+    Kaggle models are downloaded and cached by the SDK (`kagglehub`). If the model's `info.json`
+    lists the detector weights as a URL (as v4.0.3b does: MegaDetector v5a on GitHub), the SDK
+    also downloads that file with `requests` on first use. Importing the SDK makes Pillow load
+    truncated images process-wide (`PIL.ImageFile.LOAD_TRUNCATED_IMAGES = True`).
+
+    Args:
+        meta: The model's metadata.
+        sdk: The loaded SDK detector, already on the CPU.
+        label_map: Renaming of the labels, see `Detector`; keys must be in `LABELS`.
+    """
+
+    LABELS = ("animal", "human", "vehicle")  # speciesnet.constants.Detection
+    Config: ClassVar[type[ModelConfig]] = SpeciesnetDetectorConfig
+
+    def __init__(
+        self, *, meta: ModelMeta, sdk: SpeciesNetDetector, label_map: Mapping[str, str]
+    ):
+        super().__init__(meta=meta, labels=self.LABELS, label_map=label_map)
+        self.sdk = sdk
+
+    @classmethod
+    def from_config(cls, config: SpeciesnetDetectorConfig) -> Self:
+        """Build the detector from its parsed config, loading the SDK model on the CPU.
+
+        Args:
+            config: The parsed config.
+
+        Returns:
+            The detector.
+
+        Raises:
+            ValueError: A model folder whose info.json lacks an entry, or `label_map` has keys
+                that are not in `LABELS`.
+        """
+        sdk = _construct_sdk(SpeciesNetDetector, config.model_path)
+        # The SDK picks cuda/mps/cpu itself and has no device argument; `predict` reads these
+        # instance attributes, so setting them is how inference is kept on the CPU. (On a GPU
+        # host the checkpoint is briefly loaded onto the GPU before this move.)
+        sdk.device = DEVICE
+        sdk.model.to(DEVICE)
+        return cls(meta=make_meta(config), sdk=sdk, label_map=config.label_map)
+
+    def _raw_boxes(
+        self, image: Image.Image
+    ) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
+        """Run the SDK on one image and convert its boxes to relative xyxy corners."""
+        # `predict` only accepts RGB PIL images, so `preprocess` never returns None here and the
+        # SDK's "failures" result (which has no "detections") cannot occur.
+        prediction = self.sdk.predict(
+            SDK_FILEPATH_PLACEHOLDER, self.sdk.preprocess(image)
+        )
+        detections = prediction["detections"]
+        xyxy = torch.tensor(
+            [
+                [x, y, x + width, y + height]
+                for x, y, width, height in (d["bbox"] for d in detections)
+            ],
+            dtype=torch.float32,
+        ).reshape(-1, 4)
+        scores = torch.tensor([d["conf"] for d in detections], dtype=torch.float32)
+        return xyxy, scores, [d["label"] for d in detections]
+
+
+class SpeciesnetClassifier(Classifier):
+    """SpeciesNet's classifier component on a crop, without SpeciesNet's geofencing and rollup.
+
+    Only crop classifiers (`always_crop` models such as v4.0.3a) are accepted: the pipeline
+    hands over the crop of one detection, which the SDK resizes to 480x480 itself. The taxonomy
+    of each class comes from the model's label file (`uuid;class;order;family;genus;species;common
+    name`); empty label fields become `None`. Only the simple rollup of `Classifier` applies.
+    Inference runs on CPU.
+
+    Kaggle models are downloaded and cached by the SDK (`kagglehub`); as for the detector, the
+    SDK also fetches the MegaDetector weights listed in the model's `info.json` on first use.
+
+    Args:
+        meta: The model's metadata.
+        sdk: The loaded SDK classifier, on the CPU.
+
+    Raises:
+        ValueError: The model is not a crop classifier, a label line is not a taxonomy, has a
+            taxonomy gap, or the label lines are not unique.
+    """
+
+    CROP_MODEL_TYPE = "always_crop"  # the SDK's model type of crop classifiers
+    Config: ClassVar[type[ModelConfig]] = SpeciesnetClassifierConfig
+
+    def __init__(self, *, meta: ModelMeta, sdk: SpeciesNetClassifier):
+        model_type = sdk.model_info.type_
+        if model_type != self.CROP_MODEL_TYPE:
+            raise ValueError(
+                f"{meta.weights} is a '{model_type}' SpeciesNet model; classifying crops needs an "
+                f"'{self.CROP_MODEL_TYPE}' model such as "
+                f"{SpeciesnetClassifierConfig.DEFAULT_MODEL_PATH}"
+            )
+        # by index, not dict order: label line i belongs to model output i
+        label_lines = [sdk.labels[index] for index in range(len(sdk.labels))]
+        # The SDK reports classes by label line, sorted by score, so lines must be unique (each
+        # starts with its uuid; several taxa do occur twice with different uuids).
+        self._label_index = {line: index for index, line in enumerate(label_lines)}
+        if len(self._label_index) != len(label_lines):
+            raise ValueError(
+                f"the label lines of SpeciesNet model {meta.weights} are not unique"
+            )
+        super().__init__(
+            meta=meta,
+            classes=Taxonomy([_taxon_from_label(line) for line in label_lines]),
+        )
+        self.sdk = sdk
+
+    @classmethod
+    def from_config(cls, config: SpeciesnetClassifierConfig) -> Self:
+        """Build the classifier from its parsed config, loading the SDK model on the CPU.
+
+        Args:
+            config: The parsed config.
+
+        Returns:
+            The classifier.
+
+        Raises:
+            ValueError: A model folder whose info.json lacks an entry, or an invalid model (see
+                the class).
+        """
+        sdk = _construct_sdk(SpeciesNetClassifier, config.model_path, device=DEVICE)
+        return cls(meta=make_meta(config), sdk=sdk)
+
+    def _probabilities(self, image: Image.Image) -> torch.Tensor:
+        """Classify the whole crop and return the probabilities in label order."""
+        # The whole crop is the only box: the pipeline already cut the detection out.
+        crops = self.sdk.preprocess(
+            image,
+            bboxes=[BBox(xmin=0.0, ymin=0.0, width=1.0, height=1.0)],
+        )
+        prediction = self.sdk.predict(SDK_FILEPATH_PLACEHOLDER, crops, num_classes=None)
+        (classification,) = prediction["classifications_list"]
+        probabilities = torch.zeros(len(self._label_index))
+        for line, score in zip(classification["classes"], classification["scores"]):
+            probabilities[self._label_index[line]] = score
+        return probabilities
+
+
+def _taxon_from_label(line: str) -> Taxon:
+    """Turn a SpeciesNet label line (`uuid;class;order;family;genus;species;common name`) into a
+    Taxon; empty fields become None, kingdom and phylum are not part of the label.
+
+    Raises:
+        ValueError: The line does not have the seven fields.
+    """
+    fields = line.split(";")
+    if len(fields) != 7:
+        raise ValueError(
+            f"SpeciesNet label lines have 7 ';'-separated fields, got {line!r}"
+        )
+    _, class_name, order, family, genus, species, common_name = (
+        field or None for field in fields
+    )
+    return Taxon(
+        class_name=class_name,
+        order=order,
+        family=family,
+        genus=genus,
+        species=species,
+        common_name=common_name,
+    )
