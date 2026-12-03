@@ -8,11 +8,15 @@ import os
 import re
 from pathlib import Path
 
+import httpx2
 import numpy as np
 import pytest
+import requests
 import torch
+from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
 from hypothesis import given
 from hypothesis import strategies as st
+from kagglehub.exceptions import DataCorruptionError, KaggleApiHTTPError
 from PIL import Image
 from pydantic import ValidationError
 
@@ -21,7 +25,10 @@ from ml_pipeline.backends.speciesnet import (
     SpeciesnetClassifier,
     SpeciesnetDetector,
 )
+from ml_pipeline.core.errors import WeightsDownloadError
 from ml_pipeline.core.types import ModelInfo, Taxon
+from ml_pipeline.registry import ModelRegistry
+from ml_pipeline.session.session import ConfigSource, SessionConfigError, build_session
 from tests.support.property_settings import PROPERTY_SETTINGS
 from tests.support.taxonomy import TaxonomyKit
 
@@ -365,6 +372,78 @@ def test_a_config_file_builds_speciesnet(speciesnet_stub, tmp_path, model_kit):
     )
     assert type(model) is SpeciesnetDetector
     assert speciesnet_stub.instances[-1].model_name == SPECIESNET_V403B
+
+
+# --------------------------------------------------------------------- SDK downloads
+
+
+def _hub_http_error() -> HfHubHTTPError:
+    """The Hub's error for an HTTP error response."""
+    request = httpx2.Request("GET", "https://huggingface.co/api/models/org/speciesnet")
+    return HfHubHTTPError(
+        "500 from the Hub", response=httpx2.Response(500, request=request)
+    )
+
+
+HF_MODEL_PATH = "hf:org/speciesnet"
+
+
+@pytest.mark.parametrize("role", ["detector", "classifier"])
+@pytest.mark.parametrize(
+    ("model_path", "error"),
+    [
+        (SPECIESNET_V403A, requests.ConnectionError("network unreachable")),
+        (SPECIESNET_V403A, requests.HTTPError("503 from GitHub")),
+        (SPECIESNET_V403A, KaggleApiHTTPError("404 resource not found")),
+        (SPECIESNET_V403A, DataCorruptionError("checksum mismatch")),
+        (HF_MODEL_PATH, httpx2.ConnectError("network unreachable")),
+        (HF_MODEL_PATH, LocalEntryNotFoundError("no cached snapshot")),
+        (HF_MODEL_PATH, _hub_http_error()),
+    ],
+    ids=[
+        "connection",
+        "http",
+        "kaggle_http",
+        "kaggle_corrupted",
+        "hf_network",
+        "hf_no_cached_snapshot",
+        "hf_http",
+    ],
+)
+def test_speciesnet_failed_download_is_a_weights_download_error(
+    monkeypatch, model_kit, role, model_path, error
+):
+    """A failed download inside the SDK (Kaggle, GitHub or an `hf:` id) is a
+    WeightsDownloadError naming the model and the cause."""
+
+    def failing_sdk(model_name, **kwargs):
+        raise error
+
+    monkeypatch.setattr(
+        f"ml_pipeline.backends.speciesnet.SpeciesNet{role.capitalize()}", failing_sdk
+    )
+    config = speciesnet_config(model_kit, role, model_path=model_path)
+
+    with pytest.raises(WeightsDownloadError, match=re.escape(model_path)) as raised:
+        model_kit.build(config)
+
+    assert raised.value.__cause__ is error
+    assert str(error) in str(raised.value)
+
+
+def test_speciesnet_local_folder_with_missing_file_is_a_config_error(
+    model_kit, tmp_path
+):
+    """A local model folder lacking a file is not a download failure: the actual SDK's
+    FileNotFoundError becomes a SessionConfigError."""
+    detector, classifier = (
+        ConfigSource.from_request(
+            speciesnet_config(model_kit, role, model_path=str(tmp_path))
+        )
+        for role in ("detector", "classifier")
+    )
+    with pytest.raises(SessionConfigError, match="FileNotFoundError.*info.json"):
+        build_session(detector, classifier, ModelRegistry.lookup)
 
 
 # ------------------------------------------------------------------- classifier (stub)
