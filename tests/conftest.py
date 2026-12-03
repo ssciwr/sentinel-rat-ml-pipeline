@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from hypothesis import strategies as st
+from onnx import TensorProto, helper
 from PIL import Image, ImageOps
 from pydantic import ValidationError
 
@@ -20,6 +21,7 @@ from ml_pipeline.registry import ModelRegistry
 from ml_pipeline.session.session import ConfigSource, Session
 from tests.support.images import ImageFiles
 from tests.support.model_kit import ModelKit
+from tests.support.onnx_bundles import OnnxBundles
 from tests.support.payload_checks import PayloadChecks
 from tests.support.taxonomy import TaxonomyKit
 from tests.support.tiny_service import TinyService
@@ -100,6 +102,101 @@ def ultralytics_images() -> dict[str, Path]:
     from ultralytics.utils import ASSETS
 
     return {"bus": ASSETS / "bus.jpg", "zidane": ASSETS / "zidane.jpg"}
+
+
+# -------------------------------------------------------------------------- ONNX bundles
+
+
+@pytest.fixture(scope="session")
+def onnx_bundles() -> OnnxBundles:
+    """Writers of tiny ONNX bundles. Session scoped as it is stateless, so `@given` tests may use it."""
+    return OnnxBundles()
+
+
+def _red_channel_bundle_fields(role: str) -> dict:
+    """The metadata, file name and recipe of the red-channel and decoded-rows test bundles.
+
+    The classifier recipe resizes wider than the graph input and crops the middle, so a test
+    can tell the order of the transforms from the probabilities.
+    """
+    resize_size = [2, 4] if role == "classifier" else [2, 2]
+    preprocessing = [
+        {"name": "PILToTensor"},
+        {"name": "ToDtype", "args": ["float32"], "kwargs": {"scale": True}},
+        {
+            "name": "Resize",
+            "args": [resize_size],
+            "kwargs": {"interpolation": "nearest", "antialias": False},
+        },
+    ]
+    if role == "classifier":
+        preprocessing.append({"name": "CenterCrop", "kwargs": {"size": [2, 2]}})
+    return {
+        "role": role,
+        "info": {
+            "name": f"tiny-{role}",
+            "version": "1.2",
+            "description": f"Test {role}",
+        },
+        "model_file": "export.onnx",
+        "preprocessing": preprocessing,
+    }
+
+
+@pytest.fixture
+def classifier_bundle(onnx_bundles, tmp_path: Path) -> Path:
+    """A classifier emitting two probabilities derived from the red channel."""
+    nodes = [
+        helper.make_node("Gather", ["images", "red_index"], ["red_channel"], axis=1),
+        helper.make_node(
+            "ReduceMean", ["red_channel", "spatial_axes"], ["p_red"], keepdims=0
+        ),
+        helper.make_node("Sub", ["one", "p_red"], ["p_other"]),
+        helper.make_node("Concat", ["p_red", "p_other"], ["output0"], axis=1),
+    ]
+    initializers = [
+        helper.make_tensor("red_index", TensorProto.INT64, [1], [0]),
+        helper.make_tensor("spatial_axes", TensorProto.INT64, [2], [2, 3]),
+        helper.make_tensor("one", TensorProto.FLOAT, [1, 1], [1.0]),
+    ]
+    return onnx_bundles.write_bundle(
+        tmp_path / "classifier",
+        nodes=nodes,
+        initializers=initializers,
+        output_shape=[1, 2],
+        classes=[
+            {"genus": "Rattus", "species": "rattus"},
+            {"genus": "Mus", "species": "musculus"},
+        ],
+        **_red_channel_bundle_fields("classifier"),
+    )
+
+
+@pytest.fixture
+def detector_bundle(onnx_bundles, tmp_path: Path) -> Path:
+    """A detector with decoded rows that exercise padding, thresholds, and label mapping."""
+    rows = [
+        [0.5, 0.0, 1.0, 1.0, 0.25, 1.0],
+        [0.0, 0.0, 0.5, 1.0, 0.75, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, -1.0],
+        [0.0, 0.0, 0.25, 1.0, 0.125, 0.0],
+    ]
+    shape = [1, 4, 6]
+    initializer = helper.make_tensor(
+        "decoded_rows",
+        TensorProto.FLOAT,
+        shape,
+        [value for row in rows for value in row],
+    )
+    nodes = [helper.make_node("Identity", ["decoded_rows"], ["output0"])]
+    return onnx_bundles.write_bundle(
+        tmp_path / "detector",
+        nodes=nodes,
+        initializers=[initializer],
+        output_shape=shape,
+        classes=["rodent", "person"],
+        **_red_channel_bundle_fields("detector"),
+    )
 
 
 # ------------------------------------------------------------------------ service models
