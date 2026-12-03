@@ -1,1 +1,1 @@
-"""The ONNX backend's serving bundles: manifest validation and bundle loading."""
+"""The ONNX backend: serving bundles, their runtime and the models built on them."""

@@ -1,5 +1,5 @@
-"""torchvision v2 pipelines from data-only config values, such as the YOLO `preprocessing` node:
-transform name matching and argument decoding."""
+"""torchvision v2 pipelines from data-only config values: the YOLO `preprocessing` node and the
+ONNX manifest's preprocessing list share the name matching and the argument decoding."""
 
 import inspect
 from collections.abc import Iterable, Mapping, Sequence

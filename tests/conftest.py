@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+import yaml
 from hypothesis import strategies as st
 from onnx import TensorProto, helper
 from PIL import Image, ImageOps
@@ -197,6 +198,22 @@ def detector_bundle(onnx_bundles, tmp_path: Path) -> Path:
         classes=["rodent", "person"],
         **_red_channel_bundle_fields("detector"),
     )
+
+
+@pytest.fixture
+def onnx_env_configs(
+    onnx_bundles, detector_bundle, classifier_bundle, tmp_path
+) -> tuple[Path, Path]:
+    """Detector and classifier config files selecting local ONNX bundles."""
+    # a session needs a detector that outputs `animal`
+    detector = onnx_bundles.deployment(detector_bundle, "detector") | {
+        "label_map": {"rodent": "animal"}
+    }
+    classifier = onnx_bundles.deployment(classifier_bundle, "classifier")
+    paths = (tmp_path / "onnx_detector.yaml", tmp_path / "onnx_classifier.yaml")
+    for path, values in zip(paths, [detector, classifier]):
+        path.write_text(yaml.safe_dump(values), encoding="utf-8")
+    return paths
 
 
 # ------------------------------------------------------------------------ service models

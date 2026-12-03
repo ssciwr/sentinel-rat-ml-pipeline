@@ -33,6 +33,7 @@
   - [Image](#image)
   - [Configuration](#configuration)
   - [Example: run the baseline models in Docker](#example-run-the-baseline-models-in-docker)
+  - [Example: run a local ONNX bundle in Docker](#example-run-a-local-onnx-bundle-in-docker)
   - [Example: Docker Compose](#example-docker-compose)
 - [For developers](#for-developers)
   - [Setup and tests](#setup-and-tests)
@@ -45,21 +46,21 @@
 
 FastAPI microservice that detects animals in camera-trap images and classifies each detected animal by species. A client sends image paths relative to a watch folder; the service loads the images, runs a detector on each, crops every detection labelled `animal` and runs a classifier on the crop. Inference runs on CPU, one image or crop at a time.
 
-Models are chosen by deployment configs, not by code. Supported model types: `SpeciesnetDetector` and `SpeciesnetClassifier` (the validation baseline), and `YoloDetector` and `YoloClassifier` (ultralytics weights). The running detector and classifier form the **session**, which can be inspected through the API.
+Models are chosen by deployment configs, not by code. Supported model types: `SpeciesnetDetector` and `SpeciesnetClassifier` (the validation baseline), `YoloDetector` and `YoloClassifier` (ultralytics weights), and `OnnxDetector` and `OnnxClassifier` (versioned bundles, shared with the [experiments repository](https://github.com/ssciwr/smartrodent_experiments)). The running detector and classifier form the **session**, which can be inspected through the API.
 
 Developers: see [For developers](#for-developers) for the module overview, class diagrams and the flow of configuration and data.
 
 ## Status
 
-- **Working:** the analysis endpoint, the session endpoint with model cards, all four model types, weights from the Hugging Face Hub, the SpeciesNet v4.0.3 baseline configs, and validating and loading [ONNX bundles](#onnx-deployment) (no ONNX model type is registered yet, so a deployment cannot select a bundle).
+- **Working:** the analysis endpoint, the session endpoint with model cards, all six model types, weights from the Hugging Face Hub, the ONNX bundle contract (local or pinned Hugging Face Hub commit), and the SpeciesNet v4.0.3 baseline configs.
 - **Limits:**
   - Inference is CPU only and processes one image at a time; there is no batching.
   - The service assumes a single client that sends requests one at a time and has no locking.
   - The service has no authentication: anyone who can reach its port can call every endpoint. Run it only on a trusted network (see [Security](#security)).
 - **Not implemented:**
   - GPU inference: The deployment target has no GPU
-  - Model calibration: The service does not calibrate probabilities.
-  - Geofencing: This package does not implement any kind of geofencing. Speciesnet allows geofencing by default to filter species by location, but the service does not implement it because of its particular behavior of rolling up the result to a higher biological level if the top result is not allowed in a given region, and to keep things simpler. The classifier's taxonomy (SpeciesNet's label file or a YOLO config's `classes`) is the only source of species information.
+  - Model calibration: The service does not calibrate probabilities; any calibration is part of the exported graph and is described in the model card.
+  - Geofencing: This package does not implement any kind of geofencing. Speciesnet allows geofencing by default to filter species by location, but the service does not implement it because of its particular behavior of rolling up the result to a higher biological level if the top result is not allowed in a given region, and to keep things simpler. The classifier's taxonomy (SpeciesNet's label file, a YOLO config's `classes` or an ONNX bundle's `classes`) is the only source of species information.
 
 ## Quick start
 
@@ -207,8 +208,8 @@ curl -X POST http://127.0.0.1:8000/api/v1/analyze \
 | `info` | Name, version and description of the model. |
 | `source` | The deployment config file. |
 | `conf_limit` | The model's minimum confidence. |
-| `weights` | The model's `model_path`, as given, or `hf:<repo>/<file>[@<revision>]` for a Hub file. |
-| `card` | The model card text: a short text generated from `info` and `weights`. |
+| `weights` | The selected model path, the ONNX graph path within a local bundle, or `hf:<repo>/<file>[@<revision>]` for a Hub file. |
+| `card` | The model card text: the bundle's `README.md` for ONNX models; for YOLO and SpeciesNet a short text generated from `info` and `weights`. |
 | `labels` | Detector cards only: the labels the detector returns (after `label_map`). |
 | `num_classes` | Classifier cards only: the number of model outputs; outputs with an identical taxonomy are counted separately. |
 
@@ -263,7 +264,7 @@ A session is immutable: it is never changed in place.
 
 ### Security
 
-Model configs choose the artifacts the server loads. Both backends deserialize pickled checkpoints, which can run code when loaded. Use trusted model sources. The service has no authentication of its own; run it on a trusted network or behind a reverse proxy.
+Model configs choose the artifacts the server loads. Some backends deserialize pickled checkpoints, which can run code when loaded. Use trusted model sources. The service has no authentication of its own; run it on a trusted network or behind a reverse proxy.
 
 ## Model deployments
 
@@ -275,6 +276,8 @@ The key `type` selects the model class. All other keys are settings of that clas
 
 | `type` | Role | Backend | Weights from |
 | --- | --- | --- | --- |
+| `OnnxDetector` | detector | CPU ONNX Runtime, versioned bundle | local bundle directory or pinned Hugging Face Hub commit |
+| `OnnxClassifier` | classifier | CPU ONNX Runtime, versioned bundle | local bundle directory or pinned Hugging Face Hub commit |
 | `SpeciesnetDetector` | detector | SpeciesNet SDK (MegaDetector) | local folder, `kaggle:` or `hf:` id |
 | `SpeciesnetClassifier` | classifier | SpeciesNet SDK (crop classifier) | local folder, `kaggle:` or `hf:` id |
 | `YoloDetector` | detector | ultralytics | local weights file, ultralytics asset name or Hub file |
@@ -284,48 +287,70 @@ Keys shared by all types, with their meaning:
 
 | Key | Applies to | Meaning |
 | --- | --- | --- |
-| `info` | all | `name` (required), `version` and `description`, no other keys; reported as `detection_model` / `classification_model` in analysis results. |
+| `info` | SpeciesNet, YOLO (ONNX takes it from the bundle) | `name` (required), `version` and `description`, no other keys; reported as `detection_model` / `classification_model` in analysis results. |
 | `conf_limit` | all | A number (not a string or boolean): the minimum confidence in [0, 1] of returned boxes or classifications (classifications with a relative float tolerance of 1e-6). `SpeciesnetDetector` requires [0.01, 1]. |
-| `label_map` | detectors, optional | Renames model labels, e.g. `{human: person}`; non-empty strings to non-empty strings. Its keys must be labels the model emits. Applied before the service picks `animal` detections for classification. |
-| `preprocessing` | all | Required, may be empty. A mapping of torchvision v2 transform names to keyword arguments, in application order, e.g. `{resize: {size: [448, 448]}}`. Names ignore case and underscores, and `dtype` and `interpolation` strings stand for the torch dtype and interpolation mode (see [transform pipelines](#modules)); unknown names are rejected when the config is parsed, bad arguments when the model is built. Must be empty for SpeciesNet, which preprocesses images itself. |
-| `classes` | `YoloClassifier` | One taxonomy entry per model output, in output order. SpeciesNet takes the classes from the model's label file. |
+| `label_map` | detectors, optional | Renames model labels, e.g. `{rodent: animal}`; non-empty strings to non-empty strings. Its keys must be labels the model emits. Applied before the service picks `animal` detections for classification. |
+| `preprocessing` | SpeciesNet, YOLO (ONNX takes it from the bundle) | Required, may be empty. A mapping of torchvision v2 transform names to keyword arguments, in application order, e.g. `{resize: {size: [448, 448]}}`. Names ignore case and underscores, and `dtype` and `interpolation` strings stand for the torch dtype and interpolation mode (see [transform pipelines](#modules)); unknown names are rejected when the config is parsed, bad arguments when the model is built. Must be empty for SpeciesNet, which preprocesses images itself. |
+| `classes` | `YoloClassifier` | One taxonomy entry per model output, in output order. ONNX takes the classes from the bundle and SpeciesNet from the model's label file. |
 
 ### ONNX deployment
 
-Models exported to ONNX are shipped as a **bundle**: a directory (or Hub repository) with a manifest that declares everything the service needs to know about the graph. So far the bundle format and its loading (`OnnxBundle.load`) exist; **no ONNX model type is registered yet**, so no deployment config can select a bundle.
+Use `OnnxDetector` or `OnnxClassifier` for models exported to ONNX. The model is shipped as a **bundle**: a directory (or Hub repository) with a manifest that declares everything the service needs to know about the graph. Identity, class list and preprocessing come from the manifest, so the deployment config only says where the bundle is.
 
-**Bundle source.** `OnnxBundle.load` takes the model role and one of these sources:
+**Deployment config keys**
 
-| Argument | Meaning |
-| --- | --- |
-| `bundle_path` | Local bundle directory. A file that resolves outside it (e.g. through a symlink) is rejected. |
-| `hf_repo`, `hf_revision` | Instead of `bundle_path`: a Hugging Face Hub repository and the full commit hash to read it at. All bundle files are fetched at that commit; the hash is reported in lower case. Loading does not itself check that the revision is a commit hash. |
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `type` | yes | `OnnxDetector` or `OnnxClassifier`. |
+| `bundle_path` | one of `bundle_path` / `hf_repo` | Local bundle directory. A file that resolves outside it (e.g. through a symlink) is rejected. |
+| `hf_repo` | one of `bundle_path` / `hf_repo` | Hugging Face Hub repository with the bundle files. |
+| `hf_revision` | with `hf_repo` | Full 40-character commit hash. Branches and tags are rejected, so a deployment is reproducible. All bundle files are fetched at that commit. |
+| `conf_limit` | yes | Minimum confidence, in [0, 1]. |
+| `label_map` | detectors, optional | See [Deployment configs](#deployment-configs). |
+
+A local detector deployment file:
+
+```yaml
+type: OnnxDetector
+bundle_path: /etc/ml/animal-detector
+conf_limit: 0.25
+label_map: {rodent: animal}
+```
+
+A Hub classifier deployment file:
+
+```yaml
+type: OnnxClassifier
+hf_repo: org/rodent-classifier
+hf_revision: 0123456789abcdef0123456789abcdef01234567
+conf_limit: 0.25
+```
 
 **Bundle layout.** Each bundle has three files:
 
 - `config.yaml` — The versioned manifest containing the model identity, ONNX graph path, opsets, tensors, class order, and preprocessing.
-- The `.onnx` file named by `model_file` — A path relative to the bundle root. Use a self-contained graph with standard ONNX operators and tensor data embedded in the graph, without external tensor data files, custom operators or model-local functions.
-- `README.md` — The bundle's model card. Record the model version, provenance, evaluation results, intended use, and out-of-scope use here, including any calibration the graph contains. It is not parsed; its text is kept as the bundle's `card`.
+- The `.onnx` file named by `model_file` — A path relative to the bundle root. Use a self-contained graph with standard ONNX operators and tensor data embedded in the graph. External tensor data files, custom operators and model-local functions are rejected.
+- `README.md` — The bundle's model card. Record the model version, provenance, evaluation results, intended use, and out-of-scope use here, including any calibration the graph contains. The service does not parse it; it returns the text as `card` in the session endpoint.
 
 **Manifest schema (version 1).** The manifest is validated strictly: unknown keys are errors.
 
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `schema_version` | integer, must be `1` | Version of this contract. `1` is currently the only version; any future change of the format becomes version 2, and so on. |
-| `role` | `classifier` or `detector` | Must match the role the bundle is loaded for. |
-| `info` | mapping | `name` and `version` (both non-empty strings; quote numeric versions such as `"0.2"`) and an optional `description`. The identity of the model. |
+| `role` | `classifier` or `detector` | Must match the deployment's `type`. |
+| `info` | mapping | `name` and `version` (both non-empty strings; quote numeric versions such as `"0.2"`) and an optional `description`. Reported in analysis results and the model card. |
 | `model_file` | string | Path of the graph relative to the bundle root: a POSIX path to a `.onnx` file, not absolute, without `..`. |
-| `opsets` | mapping `{ai.onnx: <int>}` | The opset imports of the graph. |
+| `opsets` | mapping `{ai.onnx: <int>}` | Must equal the opset imports of the graph exactly. |
 | `input` | mapping `name`, `dtype`, `shape` | The graph's single input. `dtype` is `float32`; `shape` is `[1 or null, 3, H, W]`. Use `null` for a dynamic dimension. |
 | `output` | mapping `name`, `dtype`, `shape`, `score_semantics` | The graph's single output. `dtype` is `float32`, `score_semantics` is `probabilities`. The shape depends on the role (below). |
 | `classes` | non-empty list | Classifier: taxonomy entries in output order. Detector: label strings, indexed by the class column of the output. |
 | `preprocessing` | non-empty list | Ordered torchvision v2 transforms. Each entry has a `name` (matched ignoring case and underscores, so `to_dtype` is `ToDtype`) and optional positional `args` and named `kwargs`. |
 
-Loading validates the manifest on its own; the graph file must exist but is not opened, so it is not yet checked against the manifest.
+Session building checks the graph against the manifest: the opsets, the single input and output tensor (name, dtype and shape) and that the preprocessing can be built. The service also checks the dtype and shape of the tensors during inference for each image.
 
-*Classifier.* `classes` is a list of taxonomy entries with the optional string keys `kingdom`, `phylum`, `class_name`, `order`, `family`, `genus`, `species` and `common_name` (no other keys). The output shape is `[1 or null, C]` with `C` equal to the number of entries. The graph returns a float32 vector of class probabilities, one per entry, in that order. The probabilities sum to 1; no softmax is applied to them afterwards.
+*Classifier.* `classes` is a list of taxonomy entries with the optional string keys `kingdom`, `phylum`, `class_name`, `order`, `family`, `genus`, `species` and `common_name` (no other keys). The output shape is `[1 or null, C]` with `C` equal to the number of entries. The graph returns a float32 vector of class probabilities, one per entry, in that order. The probabilities sum to 1 and are used directly: the service does not apply a softmax.
 
-*Taxonomy gaps.* In every classifier taxonomy (the bundle manifest's list, `YoloClassifier`'s `classes` and SpeciesNet's label file), the known ranks of an entry, from `kingdom` down to `species`, must be contiguous. An unknown rank between two known ones (e.g. `class_name` and `genus` without `order` and `family`) is a config error and the classifier is not built. Ranks above the highest or below the deepest known rank may be left out, and an entry may have no rank at all; `common_name` is not a rank. Empty or whitespace-only names are rejected; an unknown name is `null` or missing.
+*Taxonomy gaps.* In every classifier taxonomy (this list, `YoloClassifier`'s `classes` and SpeciesNet's label file), the known ranks of an entry, from `kingdom` down to `species`, must be contiguous. An unknown rank between two known ones (e.g. `class_name` and `genus` without `order` and `family`) is a config error and the classifier is not built. Ranks above the highest or below the deepest known rank may be left out, and an entry may have no rank at all; `common_name` is not a rank. Empty or whitespace-only names are rejected; an unknown name is `null` or missing.
 
 *Rollup nodes.* When the [`classifications`](#post-apiv1analyze) are rolled up, a node is identified by its whole rank path down to its level, so `{genus: Rattus}` and `{family: Muridae, genus: Rattus}` do not merge at genus level. Classes without any rank are never summed, and a family-level class joins its relatives only from family level upward.
 
@@ -362,6 +387,7 @@ preprocessing:
 - Corners are normalized to the original image, so the preprocessing and the graph must preserve or account for its geometry. They lie between 0 and 1, with `x1 <= x2` and `y1 <= y2`.
 - Scores lie between 0 and 1. Rows with score 0 are padding.
 - `class_index` is an integer index into `classes`.
+- The service filters rows by `conf_limit`, ranks them by score, and applies the deployment's optional `label_map`.
 
 ```yaml
 schema_version: 1
@@ -388,9 +414,16 @@ preprocessing:
     kwargs: {antialias: true}
 ```
 
-**Preprocessing.** The list holds public torchvision v2 transform names (see [transform pipelines](#modules)) with arguments that YAML can express. Loading checks only the form of the entries; the names and arguments are not resolved yet. The example converts an RGB image to a scaled float32 tensor and resizes it. Match the deterministic preprocessing used during training, including the operation order and interpolation.
+**Preprocessing.** The list holds public torchvision v2 transform names (see [transform pipelines](#modules)) with arguments that YAML can express. The example converts an RGB image to a scaled float32 tensor and resizes it. Match the deterministic preprocessing used during training, including the operation order and interpolation. The service runs the graph on one image at a time; the tensor gets a leading dimension of size 1 because ONNX models expect one.
 
-**Calibration.** If a model is calibrated (e.g. temperature scaling), the calibration must be part of the exported graph. The manifest has no calibration key; describe the method in the bundle's model card (`README.md`).
+**Calibration.** If a model is calibrated (e.g. temperature scaling), the calibration must be part of the exported graph: classifier probabilities are used exactly as the graph outputs them. The manifest has no calibration key; describe the method in the bundle's model card (`README.md`).
+
+**Using a bundle.**
+
+1. Export the model to ONNX with the opset and tensor names you declare. Embed all weights in the single `.onnx` file.
+2. Write `config.yaml` and the model card `README.md` next to it.
+3. Put the directory on the server and point `bundle_path` at it, or push it to a Hugging Face Hub repository and use `hf_repo` with the full commit hash as `hf_revision`.
+4. Start the service. A bad manifest or a graph that does not match it is reported as a config error (503 on the first request that needs the models).
 
 ### SpeciesNet deployment
 
@@ -469,7 +502,7 @@ The container is configured through environment variables and volumes.
 | `WATCH_FOLDER_DOCKER` | `-e` | Folder inside the container that request image paths are relative to (default `/data/images`). Mount the images there. |
 | `ML_PIPELINE_PORT` | `-e` | Port the server listens on (default `8000`). If you change it, map that port with `-p`. |
 | Images | `-v <host dir>:/data/images:ro` | Mount the image folder read-only at `WATCH_FOLDER_DOCKER`. Clients send paths relative to it. |
-| Model configs, weights and folders | `-v <host dir>:/etc/ml:ro` | For config files, YOLO weights files and local model folders. Use container paths in the config files. |
+| Model configs, weights and folders | `-v <host dir>:/etc/ml:ro` | For config files, ONNX bundles, YOLO weights files and local model folders. Use container paths in the config files. |
 | Download cache | `-v <volume>:/root/.cache` | SpeciesNet models and the MegaDetector weights (cached by `kagglehub`) and Hugging Face downloads are stored under `/root/.cache`. Without a volume they are downloaded again for every new container. |
 
 The service does not read `.env` files itself; `--env-file` passes the variables to the container. YOLO asset names such as `yolo26n.pt` are downloaded into the working directory `/app`, which is lost with the container, so mount a weights file for production use.
@@ -508,6 +541,34 @@ docker stop sentinel-rat && docker rm sentinel-rat
 
 If the first request answers 503, the response `detail` and `docker logs` name the cause (unset variable, missing config file, failed download).
 
+### Example: run a local ONNX bundle in Docker
+
+Keep the deployment configs and bundles in one host folder, here `./models`:
+
+```
+models/
+  detector.yaml            # type: OnnxDetector, bundle_path: /etc/ml/animal-detector, conf_limit: 0.25
+  classifier.yaml          # type: OnnxClassifier, bundle_path: /etc/ml/rodent-classifier, conf_limit: 0.25
+  animal-detector/         # bundle: config.yaml, model.onnx, README.md
+  rodent-classifier/       # bundle: config.yaml, model.onnx, README.md
+```
+
+The paths in the YAML files are container paths. Mount the folder at `/etc/ml` and point the settings at the files:
+
+```bash
+docker run -d --name sentinel-rat \
+  -p 8000:8000 \
+  -e DETECTOR_CONFIG=/etc/ml/detector.yaml \
+  -e CLASSIFIER_CONFIG=/etc/ml/classifier.yaml \
+  -v "$PWD/models":/etc/ml:ro \
+  -v /data/camera-traps:/data/images:ro \
+  sentinel-rat-ml-pipeline
+
+curl http://127.0.0.1:8000/api/v1/session    # the cards show source and weights of the bundles
+```
+
+The session is built once and then reused, so restart the container (`docker restart sentinel-rat`) after editing a bundle or a config file.
+
 ### Example: Docker Compose
 
 ```yaml
@@ -520,6 +581,7 @@ services:
     env_file: .env
     volumes:
       - /data/camera-traps:/data/images:ro
+      - ./models:/etc/ml:ro
       - sentinel-rat-cache:/root/.cache
     restart: unless-stopped
     healthcheck:
@@ -554,7 +616,7 @@ uv run pytest --cov=ml_pipeline --cov-report=term-missing --cov-branch
 
 Check the layer contracts declared in `pyproject.toml` with `pre-commit run import-linter --all-files`.
 
-The YOLO tests download two small pretrained models into the pytest cache on first use. To include real SpeciesNet inference tests, run `RUN_SPECIESNET_INTEGRATION=1 uv run pytest`. The session, service and API tests use the tiny models of a test-only backend (`tests/support/tiny_models.py`), so apart from the test of a failing Hub download, which uses the YOLO weights, they need no downloads. The ONNX bundle tests use tiny bundles generated locally (by the `onnx_bundles` fixture in `tests/conftest.py`).
+The YOLO tests download two small pretrained models into the pytest cache on first use. To include real SpeciesNet inference tests, run `RUN_SPECIESNET_INTEGRATION=1 uv run pytest`. The session, service and API tests use the tiny models of a test-only backend (`tests/support/tiny_models.py`), so apart from the test of a failing Hub download, which uses the YOLO weights, they need no downloads. The ONNX tests use tiny bundles generated locally (by the `onnx_bundles` fixture in `tests/conftest.py`).
 
 See [AGENTS.md](AGENTS.md) for the coding guidelines and the test-driven implementation and review workflow.
 
@@ -576,15 +638,17 @@ The code lives in `src/ml_pipeline/`. Dependencies point downwards: the API call
 | `registry.py` | `ModelRegistry`: the static table from the config key `type` to a `ModelType`; `lookup` imports no backend. |
 | `backends/yolo.py` | The Ultralytics YOLO detector and classifier and their config classes. |
 | `backends/speciesnet.py` | The SpeciesNet detector and classifier, their config classes and the parsing of SpeciesNet's label lines. |
+| `backends/onnx/models.py` | The ONNX detector and classifier and their config classes. Importing it loads ONNX Runtime, which initializes native code, so the registry imports it only when an ONNX model is selected. |
 | `backends/onnx/manifest.py` | The records of the serving manifest (`config.yaml`) of an ONNX bundle. |
 | `backends/onnx/bundle.py` | Reads and validates a versioned ONNX bundle (manifest, graph, model card) from a local directory or a pinned Hugging Face Hub commit. |
+| `backends/onnx/runtime.py` | `OnnxRunner`: checks the graph against its manifest, builds the preprocessing pipeline and runs one CPU ONNX Runtime session. |
 | `core/types.py` | Domain types shared by models, analysis and session: `Detection`, `Classification`, `Taxon`, `Taxonomy` (a classifier's non-empty, gap-free list of taxa), `BoundingBox`, `ModelInfo`, `ModelMeta` (info, confidence limit, weights and card of a running model), `CLASSIFIED_LABEL` (`animal`) and `DEVICE` (`cpu`). |
 | `core/config.py` | `read_config` (reads a YAML config file) and the bases of the model configs, validated once when parsed: `ModelConfig` (`type`, `conf_limit`), `DetectorConfig` (+ `label_map`), `ClassifierConfig` and `InfoConfig` (the `info` node). Unknown keys are errors. |
 | `core/detector.py` | `Detector`: the detector abstraction. Its `predict` checks the image, calls the backend's `_raw_boxes` and applies the confidence limit, the stable descending sort and the label map. |
 | `core/classifier.py` | `Classifier`: the classifier abstraction. Its `predict` checks the image, calls the backend's `_probabilities`, sums the outputs naming the same taxon and then returns the taxa at or above the confidence limit or, if none, the rolled-up taxa. |
 | `core/image_check.py` | `require_rgb_image`: the input check shared by both `predict` methods. |
 | `core/model_type.py` | `ModelType`: module, class name and role of a model type; `load` imports the module and returns the class. |
-| `core/transforms.py` | torchvision v2 pipelines from config values, used by YOLO: `resolve_transform` (name matching) and `build_pipeline` (argument decoding and construction). |
+| `core/transforms.py` | torchvision v2 pipelines from config values, shared by YOLO and ONNX: `resolve_transform` (name matching) and `build_pipeline` (argument decoding and construction). |
 | `core/weights.py` | The YOLO and SpeciesNet weights: their config keys (`WeightsFileConfig`), `resolve_weights` (local path or Hub download) and `make_meta`. |
 | `core/errors.py` | `WeightsDownloadError`, shared by the model loaders and the API. |
 | `core/hub.py` | `download`: fetches one file from the Hugging Face Hub and turns download failures into `WeightsDownloadError`. |
@@ -592,7 +656,7 @@ The code lives in `src/ml_pipeline/`. Dependencies point downwards: the API call
 
 Outside the package, `configs/` holds the baseline model configs, `tests/` the unit, property-based and integration tests, and the [Dockerfile](Dockerfile) builds the container.
 
-**Transform pipelines.** `resolve_transform` accepts public, concrete torchvision v2 transform names, ignoring case and underscores (`to_dtype` is `ToDtype`); private names (leading underscore) and the `Transform` base class are rejected. `build_pipeline` composes `(name, args, kwargs)` steps in application order. Torch dtypes (`float32`) and interpolation modes (`bilinear`) are written as strings, whether passed as `dtype` or `interpolation` positionally or by name. Without steps it returns `v2.Identity()`. Unknown names and rejected arguments raise `ValueError`. The YOLO `preprocessing` node is built this way.
+**Transform pipelines.** `resolve_transform` accepts public, concrete torchvision v2 transform names, ignoring case and underscores (`to_dtype` is `ToDtype`); private names (leading underscore) and the `Transform` base class are rejected. `build_pipeline` composes `(name, args, kwargs)` steps in application order. Torch dtypes (`float32`) and interpolation modes (`bilinear`) are written as strings, whether passed as `dtype` or `interpolation` positionally or by name. Without steps it returns `v2.Identity()`. Unknown names and rejected arguments raise `ValueError`. The YOLO `preprocessing` node and the ONNX manifest's `preprocessing` list are built this way.
 
 #### Module dependencies
 
@@ -620,8 +684,10 @@ flowchart TD
         yolo["yolo.py"]
         speciesnet["speciesnet.py"]
         subgraph onnx["onnx/"]
+            onnx_models["models.py"]
             onnx_bundle["bundle.py"]
             onnx_manifest["manifest.py"]
+            onnx_runtime["runtime.py"]
         end
     end
     subgraph core["core/"]
@@ -679,6 +745,7 @@ flowchart TD
     registry --> classifier
     registry -. "loaded lazily" .-> yolo
     registry -. "loaded lazily" .-> speciesnet
+    registry -. "loaded lazily" .-> onnx_models
     yolo --> detector
     yolo --> classifier
     yolo --> model_config
@@ -690,8 +757,16 @@ flowchart TD
     speciesnet --> model_config
     speciesnet --> types
     speciesnet --> weights
+    onnx_models --> detector
+    onnx_models --> classifier
+    onnx_models --> model_config
+    onnx_models --> types
+    onnx_models --> onnx_bundle
+    onnx_models --> onnx_runtime
     onnx_bundle --> onnx_manifest
     onnx_bundle --> hub
+    onnx_runtime --> onnx_manifest
+    onnx_runtime --> transforms
     onnx_manifest --> model_config
     onnx_manifest --> types
 ```
@@ -744,6 +819,10 @@ classDiagram
         +type Config$
         +from_config(config)$
     }
+    class OnnxDetector {
+        +type Config$
+        +from_config(config)$
+    }
     class YoloClassifier {
         +type Config$
         +from_config(config)$
@@ -752,13 +831,19 @@ classDiagram
         +type Config$
         +from_config(config)$
     }
+    class OnnxClassifier {
+        +type Config$
+        +from_config(config)$
+    }
 
     Detector --> ModelMeta
     Classifier --> ModelMeta
     Detector <|-- YoloDetector
     Detector <|-- SpeciesnetDetector
+    Detector <|-- OnnxDetector
     Classifier <|-- YoloClassifier
     Classifier <|-- SpeciesnetClassifier
+    Classifier <|-- OnnxClassifier
     Classifier *-- TaxonomyRollup
     Classifier ..> Taxonomy : built from
     TaxonomyRollup ..> Taxonomy : built from
@@ -766,7 +851,7 @@ classDiagram
 
 #### Model configs
 
-Every backend class has one config class, in its backend's module, on top of the bases in `core/config.py` and `core/weights.py`. Private bases hold the keys and rules that the two roles of a backend share.
+Every backend class has one config class, in its backend's module, on top of the bases in `core/config.py` and, for YOLO and SpeciesNet, `core/weights.py`. Private bases hold the keys and rules that the two roles of a backend share (and, for YOLO and SpeciesNet, `info` and the weights keys).
 
 ```mermaid
 classDiagram
@@ -796,6 +881,10 @@ classDiagram
     class SpeciesnetConfig["_SpeciesnetConfig"] {
         +dict preprocessing, must be empty
     }
+    class OnnxConfig["_OnnxConfig"] {
+        +bundle_path
+        +hf_repo / hf_revision
+    }
     class YoloClassifierConfig {
         +Taxonomy classes
     }
@@ -803,6 +892,7 @@ classDiagram
     ModelConfig <|-- DetectorConfig
     ModelConfig <|-- ClassifierConfig
     ModelConfig <|-- WeightsFileConfig
+    ModelConfig <|-- OnnxConfig
     WeightsFileConfig <|-- YoloConfig
     WeightsFileConfig <|-- SpeciesnetConfig
     YoloConfig <|-- YoloDetectorConfig
@@ -813,17 +903,24 @@ classDiagram
     DetectorConfig <|-- SpeciesnetDetectorConfig
     SpeciesnetConfig <|-- SpeciesnetClassifierConfig
     ClassifierConfig <|-- SpeciesnetClassifierConfig
+    OnnxConfig <|-- OnnxDetectorConfig
+    DetectorConfig <|-- OnnxDetectorConfig
+    OnnxConfig <|-- OnnxClassifierConfig
+    ClassifierConfig <|-- OnnxClassifierConfig
     WeightsFileConfig *-- InfoConfig
 ```
 
 #### ONNX bundle
 
-`OnnxBundle.load` resolves the source, validates the manifest and then requires the model card and the graph. Nothing in the application calls it yet.
+The ONNX adapters share one loading path (`backends/onnx/models.py`): the bundle is resolved and validated first, then the runner is built from its manifest.
 
 ```mermaid
 classDiagram
     direction LR
 
+    class OnnxBackends["OnnxDetector / OnnxClassifier"] {
+        +from_config(config)$
+    }
     class OnnxBundle {
         <<frozen dataclass>>
         +Manifest manifest
@@ -848,9 +945,16 @@ classDiagram
         +classes
         +preprocessing
     }
+    class OnnxRunner {
+        +Transform transform
+        +run(image_tensor) Tensor
+    }
 
+    OnnxBackends ..> OnnxBundle : loads
+    OnnxBackends ..> OnnxRunner : builds
     OnnxBundle *-- Manifest
     OnnxBundle ..> BundleSource : reads files via
+    OnnxRunner ..> Manifest : validates graph against
 ```
 
 #### Session and schemas
@@ -954,7 +1058,7 @@ flowchart TB
     subgraph inputs["Inputs"]
         env["Environment<br/>DETECTOR_CONFIG, CLASSIFIER_CONFIG,<br/>WATCH_FOLDER_DOCKER, ML_PIPELINE_PORT"]
         yaml["Model config files<br/>configs/*.yaml"]
-        artifacts[("Model artifacts<br/>local files and folders, Hugging Face Hub,<br/>Kaggle, GitHub and hf: ids<br/>via the SpeciesNet SDK, ultralytics assets")]
+        artifacts[("Model artifacts<br/>local files and folders, ONNX bundles,<br/>Hugging Face Hub, Kaggle, GitHub and hf: ids<br/>via the SpeciesNet SDK, ultralytics assets")]
         analyzeBody["POST /api/v1/analyze body<br/>relative image paths"]
         imageFiles[("Image files")]
     end
@@ -964,7 +1068,7 @@ flowchart TB
         buildSession["routes helper<br/>reads the file<br/>named by the role's env setting"]
         modelConfig["ConfigSource<br/>values + source"]
         sessionBuild["build_session / Session.build<br/>look up both types, check their roles,<br/>parse both configs,<br/>build the detector, check it outputs animal,<br/>build the classifier"]
-        models["Detector + classifier<br/>(YOLO or SpeciesNet)"]
+        models["Detector + classifier<br/>(YOLO, SpeciesNet or ONNX)"]
         state[("app.state.session")]
     end
 

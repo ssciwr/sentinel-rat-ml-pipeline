@@ -20,6 +20,7 @@ dependencies = [
     "torch>=2.15.0",
     "torchvision>=0.29.2",
     "onnx>=1.19.0",
+    "onnxruntime>=1.31.1",
     "ultralytics>=8.4.215",
     "huggingface_hub>=1.0",
     "pyyaml>=6.0",
@@ -92,15 +93,9 @@ forbidden_modules = ["ml_pipeline.backends"]
 # both install the same `cv2` module. The override drops the GUI build (it needs X11/GL system
 # libraries and is never used: no windows on a server), so `cv2` is always the headless build.
 # pip has no overrides, so the Dockerfile installs those system libraries instead.
-# ml-dtypes: speciesnet keeps numpy < 2 on Intel macs, which only old ml-dtypes releases support, and
-# uv would use such a release everywhere; onnx (needed by speciesnet's onnx2torch) fails to import
-# with it. The constraint lifts ml-dtypes on all other platforms.
 # required-environments makes `uv lock` fail early if linux x86_64 (CI, server) loses wheels.
 [tool.uv]
 override-dependencies = ["opencv-python; sys_platform == 'never'"]
-constraint-dependencies = [
-    "ml-dtypes>=0.5; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-]
 required-environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]

@@ -1,5 +1,5 @@
 # Validation baseline, detection: SpeciesNet's detector component (MegaDetector v5a) from the
-# v4.0.3b model. Finds animals, humans and vehicles; the pipeline crops the animals.
+# v4.0.3b bundle. Finds animals, humans and vehicles; the pipeline crops the animals.
 # The SpeciesNet SDK downloads the model from Kaggle on first use (~770 MB with the detector weights).
 type: SpeciesnetDetector
 info:

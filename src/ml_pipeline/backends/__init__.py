@@ -7,7 +7,8 @@ Every model follows one contract:
   classmethod only loads the artifacts the parsed config names and calls the constructor
   (`ml_pipeline.registry` finds the class a config's `type` names);
 - `meta` (`ModelMeta`: info, confidence limit, weights, card) names the model in API responses;
-- model artifacts come from a local path (or a backend identifier) or the Hugging Face Hub;
+- model artifacts come from a local path or the Hugging Face Hub. ONNX uses a bundle with a
+  versioned serving manifest; the other backends use their existing weights and config;
 - each backend preprocesses inside its raw hook with the model's torchvision v2 transforms or its
   own built-in transforms;
 - `predict(image)` takes one RGB PIL image (loading files is the caller's job). Detectors

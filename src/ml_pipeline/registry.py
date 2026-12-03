@@ -23,11 +23,17 @@ class ModelRegistry:
         "SpeciesnetDetector": ModelType(
             "ml_pipeline.backends.speciesnet", "SpeciesnetDetector", Detector
         ),
+        "OnnxDetector": ModelType(
+            "ml_pipeline.backends.onnx.models", "OnnxDetector", Detector
+        ),
         "YoloClassifier": ModelType(
             "ml_pipeline.backends.yolo", "YoloClassifier", Classifier
         ),
         "SpeciesnetClassifier": ModelType(
             "ml_pipeline.backends.speciesnet", "SpeciesnetClassifier", Classifier
+        ),
+        "OnnxClassifier": ModelType(
+            "ml_pipeline.backends.onnx.models", "OnnxClassifier", Classifier
         ),
     }
 

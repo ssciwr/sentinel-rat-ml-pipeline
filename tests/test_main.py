@@ -376,6 +376,56 @@ def test_lazy_session_with_failing_hub_download_is_unavailable_until_it_works(
     )
 
 
+# ------------------------------------------------------------------------ ONNX sessions
+
+
+def test_lazy_session_from_env_configs_runs_local_onnx_bundles(
+    onnx_env_configs, detector_bundle, classifier_bundle
+) -> None:
+    """Env configs selecting local bundles build a session whose cards name each bundle's graph
+    and show its model card."""
+    response = _fresh_client(*onnx_env_configs).get("/api/v1/session")
+
+    assert response.status_code == 200
+    detector_card, classifier_card = response.json()["models"]
+    assert detector_card["type"] == "OnnxDetector"
+    assert detector_card["labels"] == ["animal", "person"]
+    assert classifier_card["type"] == "OnnxClassifier"
+    assert classifier_card["num_classes"] == 2
+    for card, bundle in [
+        (detector_card, detector_bundle),
+        (classifier_card, classifier_bundle),
+    ]:
+        assert card["weights"] == str(bundle / "export.onnx")
+        assert card["card"] == (bundle / "README.md").read_text(encoding="utf-8")
+
+
+def test_lazy_session_from_env_config_loads_the_pinned_hub_bundle(
+    onnx_env_configs, classifier_bundle, offline_hub
+) -> None:
+    """The model card of a Hub deployment names the graph in its pinned bundle."""
+    detector_config, classifier_config = onnx_env_configs
+    revision = "a" * 40
+    values = {
+        "type": "OnnxClassifier",
+        "hf_repo": "org/rodent-models",
+        "hf_revision": revision,
+        "conf_limit": 0.5,
+    }
+    classifier_config.write_text(yaml.safe_dump(values), encoding="utf-8")
+    shutil.copytree(
+        classifier_bundle,
+        offline_hub / "models--org--rodent-models" / "snapshots" / revision,
+    )
+
+    response = _fresh_client(detector_config, classifier_config).get("/api/v1/session")
+
+    assert response.status_code == 200
+    classifier_card = response.json()["models"][1]
+    assert classifier_card["source"] == str(classifier_config)
+    assert classifier_card["weights"] == f"hf:org/rodent-models/export.onnx@{revision}"
+
+
 # ------------------------------------------------------------------- SpeciesNet (opt-in)
 
 
