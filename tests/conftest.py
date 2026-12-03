@@ -6,7 +6,6 @@ The groups are session scoped, so that Hypothesis `@given` tests may use them.
 
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from hypothesis import strategies as st
@@ -18,6 +17,7 @@ from ml_pipeline.core.detector import Detector
 from ml_pipeline.core.model_type import ModelType
 from ml_pipeline.core.types import ModelInfo, ModelMeta
 from ml_pipeline.registry import ModelRegistry
+from ml_pipeline.session.session import ConfigSource, Session
 from tests.support.images import ImageFiles
 from tests.support.model_kit import ModelKit
 from tests.support.payload_checks import PayloadChecks
@@ -122,12 +122,13 @@ def service_configs(tiny_registry, tiny_service, tmp_path_factory) -> tuple[Path
 
 
 @pytest.fixture
-def service_models(service_configs, model_kit) -> SimpleNamespace:
-    """The tiny service models (`detector`, `classifier`), built from their config files."""
+def service_session(service_configs) -> Session:
+    """A session running the tiny service models, built from their config files."""
     detector_config, classifier_config = service_configs
-    return SimpleNamespace(
-        detector=model_kit.build_from_file(detector_config),
-        classifier=model_kit.build_from_file(classifier_config),
+    return Session.build(
+        ConfigSource.from_file(detector_config),
+        ConfigSource.from_file(classifier_config),
+        ModelRegistry.lookup,
     )
 
 

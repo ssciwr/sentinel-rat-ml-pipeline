@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 import ml_pipeline.main
 from ml_pipeline.config import Settings
 from ml_pipeline.main import create_app, main
-from tests.support.tiny_models import TinyClassifier, TinyDetector
+from tests.support.tiny_models import TinyDetector
 
 CONFIGS_DIR = Path(__file__).parents[1] / "configs"
 
@@ -19,7 +19,7 @@ def _fresh_client(
     classifier_config: Path | None,
     watch_folder: Path = Path("/data/images"),
 ) -> TestClient:
-    """A test client of a new app without models, with the given env settings."""
+    """A test client of a new app without a session, with the given env settings."""
     settings = Settings(
         _env_file=None,
         DETECTOR_CONFIG=detector_config,
@@ -31,7 +31,7 @@ def _fresh_client(
 
 @pytest.fixture
 def client(service_configs) -> TestClient:
-    """A test client of an app without models, whose env settings name the tiny-model configs."""
+    """A test client of an app without a session, whose env settings name the tiny-model configs."""
     return _fresh_client(*service_configs)
 
 
@@ -219,84 +219,106 @@ def test_main_serves_the_module_app_on_its_configured_port(monkeypatch) -> None:
     assert kwargs["port"] == 8123
 
 
-# ------------------------------------------------------------------------ model loading
+# ------------------------------------------------------------------------------- session
 
 
-def _record_builds(monkeypatch) -> list[type]:
-    """Record the class of every tiny model built from a config while the test runs."""
-    builds = []
-    for model_class in (TinyDetector, TinyClassifier):
-        build = model_class.from_config
-
-        def record(cls, config, build=build):
-            builds.append(cls)
-            return build(config)
-
-        monkeypatch.setattr(model_class, "from_config", classmethod(record))
-    return builds
-
-
-def test_models_are_built_on_the_first_request_and_reused(
-    client, served_images, monkeypatch
+def test_get_session_builds_it_from_the_env_settings_once(
+    client, service_configs, tiny_service
 ) -> None:
-    """No model is built before a request needs one; both are then built once for all requests."""
-    builds = _record_builds(monkeypatch)
-    request = {"image_paths": ["missing.jpg"]}
+    """The first GET builds the session from the env settings; the next GET shows the same one."""
+    detector_config, classifier_config = service_configs
 
-    client.get("/health")
-    assert builds == []
-    client.post("/api/v1/analyze", json=request)
-    client.post("/api/v1/analyze", json=request)
+    first = client.get("/api/v1/session")
+    second = client.get("/api/v1/session")
 
-    assert builds == [TinyDetector, TinyClassifier]
+    assert first.status_code == 200
+    body = first.json()
+    assert set(body) == {"created_at", "models"}
+    detector_card, classifier_card = body["models"]
+    assert detector_card["role"] == "detector"
+    assert detector_card["type"] == "TinyDetector"
+    assert detector_card["info"] == tiny_service.DETECTOR_INFO
+    assert detector_card["source"] == str(detector_config)
+    assert detector_card["labels"] == ["animal", "human"]
+    assert classifier_card["role"] == "classifier"
+    assert classifier_card["type"] == "TinyClassifier"
+    assert classifier_card["info"] == tiny_service.CLASSIFIER_INFO
+    assert classifier_card["source"] == str(classifier_config)
+    assert classifier_card["num_classes"] == 3
+    assert "num_classes" not in detector_card and "labels" not in classifier_card
+    assert second.json() == body
 
 
 @pytest.mark.parametrize("variable", ["DETECTOR_CONFIG", "CLASSIFIER_CONFIG"])
-def test_analyze_without_a_model_setting_fails_naming_it(client, variable) -> None:
-    """An unset model setting is an error that names the environment variable."""
-    setattr(client.app.state.settings, variable, None)
-
-    with pytest.raises(RuntimeError, match=variable):
-        client.post("/api/v1/analyze", json={"image_paths": ["a.png"]})
-
-
-def test_failed_model_build_is_retried_on_the_next_request(
-    client, served_images, monkeypatch, image_files
+def test_get_session_without_env_setting_is_unavailable_until_set(
+    client, variable
 ) -> None:
-    """A model that cannot be built (here once, in the classifier) makes the request fail with
-    500; nothing is kept, so the next request builds the models again."""
-    image_files.write_two_colour_image(served_images / "image.png")
-    request = {"image_paths": ["image.png"]}
-    # only the response matters here, as a real server would send it
-    server = TestClient(client.app, raise_server_exceptions=False)
+    """Without a session and an env setting, GET /session answers 503 naming the variable;
+    once it is set, the next request builds the session."""
+    env_settings = client.app.state.settings
+    configured = getattr(env_settings, variable)
+    setattr(env_settings, variable, None)
+
+    response = client.get("/api/v1/session")
+    assert response.status_code == 503
+    assert variable in response.json()["detail"]
+
+    setattr(env_settings, variable, configured)
+    assert client.get("/api/v1/session").status_code == 200
+
+
+def test_analyze_without_env_setting_is_unavailable(
+    client, served_images, image_files
+) -> None:
+    """/analyze needs the session, too: without a classifier setting it answers 503."""
+    client.app.state.settings.CLASSIFIER_CONFIG = None
+    image = image_files.write_two_colour_image(served_images / "image.png").name
+
+    response = client.post("/api/v1/analyze", json={"image_paths": [image]})
+
+    assert response.status_code == 503
+    assert "CLASSIFIER_CONFIG" in response.json()["detail"]
+
+
+def test_config_file_that_is_not_utf8_is_unavailable(client, service_configs, tmp_path):
+    """A config file in another encoding (here Latin-1 with an umlaut) cannot be read: the lazy
+    build answers 503."""
+    detector_config, _ = service_configs
+    latin1_config = tmp_path / "detector_latin1.yaml"
+    latin1_config.write_bytes(
+        detector_config.read_text()
+        .replace("TinyDetector", "TínyDetector")
+        .encode("latin-1")
+    )
+    client.app.state.settings.DETECTOR_CONFIG = latin1_config
+
+    response = client.get("/api/v1/session")
+
+    assert response.status_code == 503
+    assert "UnicodeDecodeError" in response.json()["detail"]
+
+
+def test_lazy_session_with_missing_config_file_is_unavailable(client, tmp_path) -> None:
+    """A configured config file that does not exist makes the lazy build fail with 503."""
+    client.app.state.settings.DETECTOR_CONFIG = tmp_path / "missing.yaml"
+    response = client.get("/api/v1/session")
+    assert response.status_code == 503
+    assert response.json()["detail"]
+
+
+def test_session_whose_model_fails_to_build_is_unavailable(client, monkeypatch) -> None:
+    """Readable configs whose model cannot be built (here the weights download fails) make the
+    lazy build answer 503 with the reason."""
 
     def fail_to_build(cls, config):
         raise OSError("weights download failed")
 
-    with monkeypatch.context() as broken:
-        broken.setattr(TinyClassifier, "from_config", classmethod(fail_to_build))
-        assert server.post("/api/v1/analyze", json=request).status_code == 500
-    response = server.post("/api/v1/analyze", json=request)
+    monkeypatch.setattr(TinyDetector, "from_config", classmethod(fail_to_build))
 
-    assert response.status_code == 200
-    (result,) = response.json()["results"]
-    assert result["detections"]
+    response = client.get("/api/v1/session")
 
-
-def test_analyze_runs_the_models_of_the_configs_in_the_settings(
-    client, served_images, tiny_service, tmp_path, image_files
-) -> None:
-    """The models are those of the config files the settings name when they are first needed."""
-    human_only = [[*tiny_service.HUMAN_BOX.values(), 0.8, 1.0]]
-    client.app.state.settings.DETECTOR_CONFIG = tiny_service.write_detector_config(
-        tmp_path / "human_detector", human_only
-    )
-    image_files.write_two_colour_image(served_images / "image.png")
-
-    response = client.post("/api/v1/analyze", json={"image_paths": ["image.png"]})
-
-    (result,) = response.json()["results"]
-    assert [d["detected_class"] for d in result["detections"]] == ["human"]
+    assert response.status_code == 503
+    assert "OSError: weights download failed" in response.json()["detail"]
 
 
 # ------------------------------------------------------------------- SpeciesNet (opt-in)

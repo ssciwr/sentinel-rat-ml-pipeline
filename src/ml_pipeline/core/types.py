@@ -13,7 +13,8 @@ from pydantic import (
     model_validator,
 )
 
-# only detections with this label are passed to species classification
+# only detections with this label are passed to species classification; a session's
+# detector must be able to output it
 CLASSIFIED_LABEL = "animal"
 
 DEVICE = "cpu"  # all inference runs on CPU: the inference server has no GPU
