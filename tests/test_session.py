@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 from ml_pipeline.core.classifier import Classifier
 from ml_pipeline.core.config import ClassifierConfig, DetectorConfig, read_config
 from ml_pipeline.core.detector import Detector
+from ml_pipeline.core.errors import WeightsDownloadError
 from ml_pipeline.core.types import ModelInfo, Taxonomy
 from ml_pipeline.registry import ModelRegistry
 from ml_pipeline.session.schemas import ClassifierCard, DetectorCard, SessionInfo
@@ -290,6 +291,20 @@ def test_model_that_fails_to_build_is_a_session_config_error(config_file, error_
             config_file("classifier", _fake_values("FakeClassifier")),
             _failing_lookup(error_type("no weights")),
         )
+
+
+def test_weights_download_error_passes_through_build_session(config_file):
+    """A failed Hub download is no config error: build_session lets it through unwrapped."""
+    error = WeightsDownloadError("cannot download the weights")
+
+    with pytest.raises(WeightsDownloadError) as raised:
+        build_session(
+            config_file("detector", _fake_values("FakeDetector")),
+            config_file("classifier", _fake_values("FakeClassifier")),
+            _failing_lookup(error),
+        )
+
+    assert raised.value is error
 
 
 def _fake_lookup(meta, built: list[str], tiny_service):

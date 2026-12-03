@@ -18,7 +18,7 @@ class ModelCard(BaseModel):
     info: ModelInfo
     source: str  # the config file path
     conf_limit: float
-    weights: str  # the model_path
+    weights: str  # the model_path, or "hf:<repo>/<filename>[@<revision>]"
     card: str  # model card text
 
 

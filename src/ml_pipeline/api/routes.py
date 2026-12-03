@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from ml_pipeline.analysis.pipeline import analyze_images
 from ml_pipeline.analysis.schemas import AnalyzeResponse
 from ml_pipeline.api.schemas import AnalyzeRequest
+from ml_pipeline.core.errors import WeightsDownloadError
 from ml_pipeline.registry import ModelRegistry
 from ml_pipeline.session.schemas import SessionInfo
 from ml_pipeline.session.session import (
@@ -61,8 +62,8 @@ def get_session(request: Request) -> Session:
                 _env_config("CLASSIFIER_CONFIG", request),
                 ModelRegistry.lookup,
             )
-        except SessionConfigError as error:
-            # anticipated: the server's models are not (correctly) configured or not loadable;
+        except (SessionConfigError, WeightsDownloadError) as error:
+            # anticipated: the server's models are not (correctly) configured or not downloadable;
             # the client gets the reason, the log keeps the traceback
             logging.getLogger(__name__).exception("building the session failed")
             raise HTTPException(

@@ -7,9 +7,9 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 - Python 3.13 or later
 - FastAPI and Uvicorn for the HTTP service
 - Pydantic and pydantic-settings for schemas and settings
-- PyTorch for inference and torchvision v2 transforms for preprocessing pipelines
-- SpeciesNet for detection and classification
-- PyYAML for model configuration
+- PyTorch for inference and torchvision v2 for image preprocessing
+- Ultralytics YOLO and SpeciesNet for detection and classification
+- Hugging Face Hub for downloading model weights and PyYAML for model configuration
 - uv for dependency management and Hatchling for packaging
 - pytest, pytest-cov, and Hypothesis for testing, coverage, and property-based testing
 - import-linter for enforcing the layer contracts
@@ -19,10 +19,10 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 
 - `src/ml_pipeline/` contains the application and service entry point in `main.py`.
 - `src/ml_pipeline/api/` contains the FastAPI routes.
-- `src/ml_pipeline/backends/` contains the detector and classifier implementations (SpeciesNet), and `src/ml_pipeline/registry.py` the table of model types.
+- `src/ml_pipeline/backends/` contains the detector and classifier implementations (YOLO, SpeciesNet), and `src/ml_pipeline/registry.py` the table of model types.
 - `src/ml_pipeline/analysis/` contains the analysis pipeline (detect, crop, classify), image loading and the `/analyze` response schemas.
 - `src/ml_pipeline/session/` contains the session of running models, its config sources and the session response schemas.
-- `src/ml_pipeline/core/` contains shared types (including the validated `Taxonomy`), the detector and classifier abstractions, the model config bases and config file reading, model types, the input image check, torchvision transforms, model weights and taxonomy rollup.
+- `src/ml_pipeline/core/` contains shared types (including the validated `Taxonomy`), the detector and classifier abstractions, the model config bases and config file reading, model types, the input image check, torchvision transforms, model weights, errors, Hugging Face Hub download and taxonomy rollup.
 - `configs/` contains baseline SpeciesNet detector and classifier YAML configs.
 - `tests/` contains unit, property-based, and integration tests. Shared fixtures live in `tests/conftest.py`; the helper classes and strategies behind them live in `tests/support/`. The test-only fake backend lives in `tests/support/tiny_models.py`.
 - `pyproject.toml` defines project metadata and dependencies.
@@ -47,7 +47,7 @@ Check both line and branch coverage:
 
 Check the layer contracts with `pre-commit run import-linter --all-files`.
 
-To include real SpeciesNet inference tests, run `RUN_SPECIESNET_INTEGRATION=1 uv run --extra dev pytest`.
+The YOLO tests download small pretrained weights on first use. To include real SpeciesNet inference tests, run `RUN_SPECIESNET_INTEGRATION=1 uv run --extra dev pytest`.
 
 ## Restrictions
 

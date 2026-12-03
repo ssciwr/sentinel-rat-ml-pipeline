@@ -94,6 +94,14 @@ def open_rgb() -> Callable[[Path], Image.Image]:
     return open_rgb
 
 
+@pytest.fixture(scope="session")
+def ultralytics_images() -> dict[str, Path]:
+    """Sample photographs bundled with ultralytics."""
+    from ultralytics.utils import ASSETS
+
+    return {"bus": ASSETS / "bus.jpg", "zidane": ASSETS / "zidane.jpg"}
+
+
 # ------------------------------------------------------------------------ service models
 
 
@@ -130,6 +138,37 @@ def service_session(service_configs) -> Session:
         ConfigSource.from_file(classifier_config),
         ModelRegistry.lookup,
     )
+
+
+@pytest.fixture(scope="session")
+def yolo_weights(pytestconfig):
+    """Return a function giving the path of a pretrained YOLO model in the pytest cache.
+
+    Ultralytics downloads known asset names to the given path on first use, so the
+    weights are fetched once and reused across runs. Without network or cache this
+    fails loudly instead of skipping, so YOLO coverage cannot silently disappear.
+    """
+    from ultralytics import YOLO
+
+    cache = getattr(pytestconfig, "cache", None)
+    if cache is None:
+        pytest.fail(
+            "the YOLO tests keep their weights in the pytest cache; do not run with -p no:cacheprovider"
+        )
+    weights_dir = cache.mkdir("yolo_weights")
+
+    def weights(name: str) -> Path:
+        path = weights_dir / name
+        try:
+            if not path.exists():
+                YOLO(str(path))
+        except Exception as error:  # noqa: BLE001 - any failure here means the fixture is unusable
+            pytest.fail(
+                f"pretrained YOLO weights not cached and download failed: {error}"
+            )
+        return path
+
+    return weights
 
 
 @pytest.fixture
@@ -200,3 +239,16 @@ def error_fields() -> Callable[[ValidationError], set]:
 def payload_checks() -> PayloadChecks:
     """Assertions on predictions. Session scoped as it is stateless, so `@given` tests may use it."""
     return PayloadChecks()
+
+
+@pytest.fixture
+def hub_stub(monkeypatch, tmp_path):
+    """Record calls to the external Hub file downloader without hitting the network."""
+    calls = []
+
+    def fake_hf_hub_download(repo_id, filename, revision=None, **kwargs):
+        calls.append({"repo_id": repo_id, "filename": filename, "revision": revision})
+        return str(tmp_path / filename)
+
+    monkeypatch.setattr("ml_pipeline.core.hub.hf_hub_download", fake_hf_hub_download)
+    return calls

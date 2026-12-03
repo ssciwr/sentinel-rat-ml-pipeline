@@ -5,6 +5,7 @@ real-model test (`RUN_SPECIESNET_INTEGRATION=1`).
 """
 
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -35,6 +36,7 @@ def speciesnet_config(model_kit, role: str, **overrides) -> dict:
     return {
         "type": f"Speciesnet{role.capitalize()}",
         "info": model_kit.INFO,
+        "preprocessing": {},
         "conf_limit": 0.1,
     } | overrides
 
@@ -273,6 +275,43 @@ def test_speciesnet_runs_on_cpu(speciesnet_stub, model_kit):
     assert all(p.device.type == "cpu" for p in detector.model.parameters())
 
 
+@pytest.mark.parametrize("role", ["detector", "classifier"])
+@pytest.mark.parametrize(
+    "hub_args",
+    [
+        {"hf_repo": "org/speciesnet"},
+        {"hf_repo": "org/speciesnet", "hf_filename": "m.pt"},
+    ],
+    ids=["repo_only", "repo_and_filename"],
+)
+def test_speciesnet_config_refuses_hf_repo(hub_stub, role, hub_args, model_kit):
+    """hf_repo/hf_filename fetch one file, but a SpeciesNet model is a folder."""
+    reason = re.escape(
+        "hf_repo + hf_filename fetch a single file, but a SpeciesNet model is a folder"
+    )
+    with pytest.raises(ValidationError, match=reason):
+        model_kit.parse(speciesnet_config(model_kit, role, **hub_args))
+    assert hub_stub == []
+
+
+@pytest.mark.parametrize("role", ["detector", "classifier"])
+@pytest.mark.parametrize("key", ["hf_filename", "hf_revision"])
+def test_speciesnet_config_rejects_stray_hub_arguments(role, key, model_kit):
+    """Without hf_repo, the other Hub arguments are not silently ignored."""
+    with pytest.raises(ValidationError, match=key):
+        model_kit.parse(speciesnet_config(model_kit, role, **{key: "x"}))
+
+
+@pytest.mark.parametrize("role", ["detector", "classifier"])
+@pytest.mark.parametrize(
+    "preprocessing", [{"resize": {"size": [16, 16]}}, 3, ["resize"]]
+)
+def test_speciesnet_config_requires_empty_preprocessing(role, preprocessing, model_kit):
+    """SpeciesNet preprocesses images itself."""
+    with pytest.raises(ValidationError, match="preprocessing"):
+        model_kit.parse(speciesnet_config(model_kit, role, preprocessing=preprocessing))
+
+
 @pytest.mark.parametrize("conf_limit", [0.0, 0.005, "0.5", None])
 def test_speciesnet_detector_config_rejects_invalid_conf_limits(conf_limit, model_kit):
     """The SDK has a 0.01 score floor; non-numbers are rejected like for every model."""
@@ -296,6 +335,17 @@ def test_speciesnet_accepts_its_score_floor(speciesnet_stub, model_kit):
     assert len(speciesnet_stub.instances) == 1
 
 
+@pytest.mark.parametrize("preprocessing", [{}, None])
+def test_speciesnet_accepts_empty_preprocessing(
+    speciesnet_stub, preprocessing, model_kit
+):
+    """An empty preprocessing node, `{}` or YAML null, is accepted."""
+    model_kit.build(
+        speciesnet_config(model_kit, "detector", preprocessing=preprocessing)
+    )
+    assert len(speciesnet_stub.instances) == 1
+
+
 def test_speciesnet_weights_name_the_default_model(speciesnet_stub, model_kit):
     """Without model_path, the weights are the pinned default Kaggle model."""
     model = model_kit.build(speciesnet_config(model_kit, "detector"))
@@ -307,6 +357,7 @@ def test_a_config_file_builds_speciesnet(speciesnet_stub, tmp_path, model_kit):
     config = {
         "type": "SpeciesnetDetector",
         "info": model_kit.INFO,
+        "preprocessing": {},
         "conf_limit": 0.1,
     }
     model = model_kit.build_from_file(
@@ -739,6 +790,7 @@ def test_a_config_file_builds_the_speciesnet_classifier(
     config = {
         "type": "SpeciesnetClassifier",
         "info": model_kit.INFO,
+        "preprocessing": {},
         "conf_limit": 0.05,
     }
     assert (
@@ -755,7 +807,9 @@ def test_a_config_file_builds_the_speciesnet_classifier(
 
 
 @pytest.mark.speciesnet_integration
-def test_real_speciesnet_detects_a_rodent(model_kit, open_rgb):
+def test_real_speciesnet_detects_rodent_and_people(
+    ultralytics_images, model_kit, open_rgb
+):
     """Real SpeciesNet inference. Run with RUN_SPECIESNET_INTEGRATION=1.
 
     SPECIESNET_MODEL may name a local model folder or Kaggle id; otherwise the pinned
@@ -771,5 +825,9 @@ def test_real_speciesnet_detects_a_rodent(model_kit, open_rgb):
         speciesnet_config(model_kit, "detector", conf_limit=0.5, **model_kwargs)
     )
     rodent = model.predict(open_rgb(Path(__file__).parent / "data" / "rodent.jpg"))
+    people = model.predict(open_rgb(ultralytics_images["zidane"]))
 
     assert "animal" in {d.detected_class for d in rodent}
+    labels = {d.detected_class for d in people}
+    assert "animal" not in labels
+    assert "human" in labels

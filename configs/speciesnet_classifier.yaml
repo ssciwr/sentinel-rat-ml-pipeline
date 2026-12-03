@@ -11,3 +11,4 @@ info:
   description: SpeciesNet v4.0.3a crop classifier; no geofencing or SpeciesNet rollup, simple rollup if no class passes
 model_path: kaggle:google/speciesnet/pyTorch/v4.0.3a/1
 conf_limit: 0.05
+preprocessing: {}
