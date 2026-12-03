@@ -119,29 +119,6 @@ def test_looking_up_types_imports_no_backend_library(tmp_path):
     _assert_runs_without_importing(script, BACKEND_LIBRARIES, tmp_path)
 
 
-def test_swapped_configs_are_rejected_without_importing_any_backend_library(tmp_path):
-    """The role is known from the type alone, so a swapped session fails before any backend
-    is loaded."""
-    paths = [tmp_path / "classifier.yaml", tmp_path / "detector.yaml"]
-    for path, name in zip(paths, ["SpeciesnetClassifier", "SpeciesnetDetector"]):
-        path.write_text(f"type: {name}\n", encoding="utf-8")
-    script = (
-        "from ml_pipeline.registry import ModelRegistry\n"
-        "from ml_pipeline.session.session import ConfigSource, Session\n"
-        "try:\n"
-        "    Session.build(\n"
-        "        ConfigSource.from_file(sys.argv[1]),\n"
-        "        ConfigSource.from_file(sys.argv[2]),\n"
-        "        ModelRegistry.lookup,\n"
-        "    )\n"
-        "except TypeError as error:\n"
-        '    assert "SpeciesnetClassifier" in str(error), error\n'
-        "else:\n"
-        '    raise AssertionError("swapped configs were accepted")\n'
-    )
-    _assert_runs_without_importing(script, BACKEND_LIBRARIES, tmp_path, *paths)
-
-
 # ---------------------------------------------------- config validation (all backends)
 
 

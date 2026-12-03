@@ -9,7 +9,7 @@ Every model follows one contract:
 - `meta` (`ModelMeta`: info, confidence limit, weights, card) names the model in API responses;
 - `predict(image)` takes one RGB PIL image (loading files is the caller's job). Detectors
   return labelled `Detection`s, classifiers return `Classification`s (of the classes that
-  reach the confidence limit or, if none does, of higher taxa, see `core.rollup`).
+  reach the confidence limit).
 
 There is no batching: every call processes one image. All inference runs on CPU.
 """

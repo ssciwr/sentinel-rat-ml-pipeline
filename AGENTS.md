@@ -21,8 +21,7 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 - `src/ml_pipeline/api/` contains the FastAPI routes.
 - `src/ml_pipeline/backends/` contains the detector and classifier implementations (SpeciesNet), and `src/ml_pipeline/registry.py` the table of model types.
 - `src/ml_pipeline/analysis/` contains the analysis pipeline (detect, crop, classify), image loading and the `/analyze` response schemas.
-- `src/ml_pipeline/session/` contains the session of running models, its config sources and the session response schemas.
-- `src/ml_pipeline/core/` contains shared types (including the validated `Taxonomy`), the detector and classifier abstractions, the model config bases and config file reading, model types, the input image check, model weights and taxonomy rollup.
+- `src/ml_pipeline/core/` contains shared types (including the validated `Taxonomy`), the detector and classifier abstractions, the model config bases and config file reading, model types, the input image check and model weights.
 - `configs/` contains baseline SpeciesNet detector and classifier YAML configs.
 - `tests/` contains unit, property-based, and integration tests. Shared fixtures live in `tests/conftest.py`; the helper classes and strategies behind them live in `tests/support/`. The test-only fake backend lives in `tests/support/tiny_models.py`.
 - `pyproject.toml` defines project metadata and dependencies.
@@ -52,6 +51,7 @@ To include real SpeciesNet inference tests, run `RUN_SPECIESNET_INTEGRATION=1 uv
 ## Restrictions
 
 - do not commit anything to git unless told so explicitly
+- never add AI attribution to commits or pull requests: no `Co-Authored-By` trailers, "Generated with" lines or AI author names. Everything in the repository is under the human's name only
 - never commit secrets into git, e.g., API keys
 - never edit code without asking first and giving a clear step-by-step plan first
 - never modify the data in the ./datasets directory unless explicitly told to do so. It contains the data of the project in various stages or. processing and must hence be held sacred! If told to modify it, raise the concern that this is normally forbidden first, plan out a step-by-step workflow and ask for explicit permission to execute it first.

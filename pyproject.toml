@@ -59,7 +59,7 @@ type = "layers"
 containers = ["ml_pipeline"]
 layers = [
     "main : api : config : registry",
-    "analysis | session | backends",
+    "analysis | backends",
     "core",
 ]
 exhaustive = true # a new top-level module must be given a layer

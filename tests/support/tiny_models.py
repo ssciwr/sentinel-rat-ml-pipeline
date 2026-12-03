@@ -1,4 +1,4 @@
-"""A test-only backend of tiny models, so that the session, service and API tests run real
+"""A test-only backend of tiny models, so that the service and API tests run real
 detectors and classifiers without loading model weights.
 
 The types are known to `ModelRegistry` only in tests that use the `tiny_registry` fixture.

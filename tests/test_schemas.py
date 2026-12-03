@@ -1,7 +1,6 @@
-"""Tests for the request/response schemas (`ml_pipeline.session.schemas`)."""
+"""Tests for the taxonomy schemas (`ml_pipeline.core.types`)."""
 
 import json
-from datetime import UTC, datetime
 
 import pytest
 from hypothesis import given, settings
@@ -9,8 +8,6 @@ from hypothesis import strategies as st
 from pydantic import ValidationError
 
 from ml_pipeline.core.types import Classification, Taxon, Taxonomy
-from ml_pipeline.session.schemas import ClassifierCard, DetectorCard, SessionInfo
-from tests.support.taxonomy import TaxonomyKit
 
 BROWN_RAT = {
     "kingdom": "Animalia",
@@ -62,41 +59,6 @@ def test_taxonomy_rejects_empty_and_malformed_lists(entries):
     """A taxonomy is a non-empty list of valid taxa."""
     with pytest.raises(ValidationError):
         Taxonomy.model_validate(entries)
-
-
-@st.composite
-def gapped_taxonomies(draw) -> tuple[list[Taxon], Taxon, int, list[str]]:
-    """Gap-free taxonomy entries, one entry with a gap, the index to insert it at, and the
-    ranks it lacks between its highest and deepest known rank, from the top down."""
-    entries = draw(st.lists(TaxonomyKit.gap_free_taxa(), min_size=1, max_size=4))
-    top = draw(st.integers(0, len(TaxonomyKit.RANKS) - 3))
-    bottom = draw(st.integers(top + 2, len(TaxonomyKit.RANKS) - 1))
-    missing = draw(
-        st.sets(st.sampled_from(TaxonomyKit.RANKS[top + 1 : bottom]), min_size=1)
-    )
-    gapped = Taxon(
-        **{
-            rank: f"gapped {rank}"
-            for rank in TaxonomyKit.RANKS[top : bottom + 1]
-            if rank not in missing
-        }
-    )
-    index = draw(st.integers(0, len(entries)))
-    return entries, gapped, index, sorted(missing, key=TaxonomyKit.RANKS.index)
-
-
-@settings(deadline=None, max_examples=100)
-@given(case=gapped_taxonomies())
-def test_only_taxonomies_with_a_gap_are_rejected(case):
-    """Gap-free entries (including rankless ones and ones lacking top or bottom ranks) are
-    accepted; adding an entry with a gap is rejected, naming its class index and the missing
-    ranks."""
-    entries, gapped, index, missing = case
-    assert Taxonomy(entries).root == entries
-
-    message = f"class index {index} has a gap: {', '.join(missing)} unknown"
-    with pytest.raises(ValidationError, match=message):
-        Taxonomy(entries[:index] + [gapped] + entries[index:])
 
 
 TAXON_FIELDS = list(BROWN_RAT)
@@ -157,89 +119,3 @@ def test_classification_without_genus_serialises_null():
     )
     assert list(serialised) == [*BROWN_RAT, "confidence"]
     assert serialised["genus"] is None
-
-
-CARD_FIELDS = {
-    "type": "SpeciesnetDetector",
-    "info": {"name": "speciesnet-detector", "version": "v4.0.3b", "description": None},
-    "source": "/etc/ml/detector.yaml",
-    "conf_limit": 0.1,
-    "weights": "kaggle:google/speciesnet/pyTorch/v4.0.3b/1",
-    "card": "# speciesnet-detector\n",
-}
-DETECTOR_CARD = CARD_FIELDS | {
-    "role": "detector",
-    "labels": ["animal", "human", "vehicle"],
-}
-CLASSIFIER_CARD = CARD_FIELDS | {
-    "type": "SpeciesnetClassifier",
-    "role": "classifier",
-    "num_classes": 2498,
-}
-
-
-def test_session_info_json_shape():
-    """A session is described by its creation time and one card per model: the detector card
-    carries the labels, the classifier card the number of classes, and neither the other's field."""
-    info = SessionInfo(
-        created_at=datetime(2026, 11, 18, 12, 0, tzinfo=UTC),
-        models=[DetectorCard(**DETECTOR_CARD), ClassifierCard(**CLASSIFIER_CARD)],
-    )
-
-    serialised = json.loads(info.model_dump_json())
-
-    assert list(serialised) == ["created_at", "models"]
-    assert serialised["created_at"].startswith("2026-11-18T12:00:00")
-    assert serialised["models"] == [DETECTOR_CARD, CLASSIFIER_CARD]
-
-
-def test_session_info_parses_each_card_by_its_role():
-    """Read back from JSON, each card becomes the card type its role names."""
-    info = SessionInfo.model_validate(
-        {
-            "created_at": "2026-11-18T12:00:00Z",
-            "models": [DETECTOR_CARD, CLASSIFIER_CARD],
-        }
-    )
-    assert [type(card) for card in info.models] == [DetectorCard, ClassifierCard]
-
-
-@pytest.mark.parametrize(
-    "card",
-    [
-        CARD_FIELDS | {"role": "segmenter", "labels": ["animal"]},  # no such role
-        CARD_FIELDS | {"role": "detector"},  # a detector card needs its labels
-        CARD_FIELDS
-        | {"role": "classifier"},  # a classifier card needs its number of classes
-        DETECTOR_CARD | {"num_classes": 3},  # a detector card has no number of classes
-        CLASSIFIER_CARD | {"labels": ["animal"]},  # a classifier card has no labels
-        CLASSIFIER_CARD | {"role": "detector"},  # role and fields must match
-    ],
-    ids=[
-        "unknown_role",
-        "detector_without_labels",
-        "classifier_without_count",
-        "detector_with_count",
-        "classifier_with_labels",
-        "detector_role_with_classifier_fields",
-    ],
-)
-def test_invalid_model_cards_are_rejected(card):
-    """A card's role is one of the two pipeline roles, and it carries exactly that role's fields."""
-    with pytest.raises(ValidationError):
-        SessionInfo.model_validate(
-            {"created_at": "2026-11-18T12:00:00Z", "models": [card]}
-        )
-
-
-@pytest.mark.parametrize(
-    ("card_type", "card"),
-    [
-        (DetectorCard, DETECTOR_CARD | {"role": "classifier"}),
-        (ClassifierCard, CLASSIFIER_CARD | {"role": "detector"}),
-    ],
-)
-def test_model_card_role_is_fixed_by_its_type(card_type, card):
-    """A detector card cannot claim the classifier role, nor the reverse."""
-    with pytest.raises(ValidationError):
-        card_type(**card)

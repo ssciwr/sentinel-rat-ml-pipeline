@@ -13,12 +13,12 @@ def create_app(settings: Settings) -> FastAPI:
         settings: The service settings; routes read them from `app.state.settings`.
 
     Returns:
-        A new app without a session; the models are built on the first request that needs
-        them (see `api.routes.get_session`).
+        A new app without models; they are built on the first request that needs them
+        (see `api.routes.get_models`).
     """
     app = FastAPI(title="ML Pipeline", version="0.1.0")
     app.state.settings = settings
-    app.state.session = None
+    app.state.models = None
     app.include_router(api_router, prefix="/api/v1")
 
     @app.get("/health")

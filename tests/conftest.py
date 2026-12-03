@@ -6,6 +6,7 @@ The groups are session scoped, so that Hypothesis `@given` tests may use them.
 
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from hypothesis import strategies as st
@@ -17,11 +18,8 @@ from ml_pipeline.core.detector import Detector
 from ml_pipeline.core.model_type import ModelType
 from ml_pipeline.core.types import ModelInfo, ModelMeta
 from ml_pipeline.registry import ModelRegistry
-from ml_pipeline.session.session import ConfigSource, Session
 from tests.support.images import ImageFiles
 from tests.support.model_kit import ModelKit
-from tests.support.payload_checks import PayloadChecks
-from tests.support.taxonomy import TaxonomyKit
 from tests.support.tiny_service import TinyService
 
 
@@ -44,15 +42,6 @@ def make_meta():
         )
 
     return _make_meta
-
-
-# ---------------------------------------------------------------------------- taxonomies
-
-
-@pytest.fixture(scope="session")
-def taxonomy() -> TaxonomyKit:
-    """Taxonomy strategies and helpers. Session scoped as it is stateless, so `@given` tests may use it."""
-    return TaxonomyKit()
 
 
 # -------------------------------------------------------------------------------- images
@@ -122,13 +111,12 @@ def service_configs(tiny_registry, tiny_service, tmp_path_factory) -> tuple[Path
 
 
 @pytest.fixture
-def service_session(service_configs) -> Session:
-    """A session running the tiny service models, built from their config files."""
+def service_models(service_configs, model_kit) -> SimpleNamespace:
+    """The tiny service models (`detector`, `classifier`), built from their config files."""
     detector_config, classifier_config = service_configs
-    return Session.build(
-        ConfigSource.from_file(detector_config),
-        ConfigSource.from_file(classifier_config),
-        ModelRegistry.lookup,
+    return SimpleNamespace(
+        detector=model_kit.build_from_file(detector_config),
+        classifier=model_kit.build_from_file(classifier_config),
     )
 
 
@@ -194,9 +182,3 @@ def error_fields() -> Callable[[ValidationError], set]:
         return {part for detail in error.errors() for part in detail["loc"]}
 
     return error_fields
-
-
-@pytest.fixture(scope="session")
-def payload_checks() -> PayloadChecks:
-    """Assertions on predictions. Session scoped as it is stateless, so `@given` tests may use it."""
-    return PayloadChecks()
