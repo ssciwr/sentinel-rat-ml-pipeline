@@ -1,8 +1,9 @@
 """ML Pipeline - Animal detection and species classification service."""
 
 from fastapi import FastAPI
-from ml_pipeline.config import settings
+
 from ml_pipeline.api.routes import router as api_router
+from ml_pipeline.config import settings
 
 app = FastAPI(title="ML Pipeline", version="0.1.0")
 app.include_router(api_router, prefix="/api/v1")
