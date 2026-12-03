@@ -475,21 +475,28 @@ def test_speciesnet_classifier_taxonomy_comes_from_the_labels(
     assert build_speciesnet_classifier().classes == SPECIESNET_TAXA
 
 
-@pytest.mark.parametrize(("conf_limit", "count"), [(0.0, 5), (0.1, 4)])
+@pytest.mark.parametrize(("conf_limit", "count"), [(0.0, 4), (0.1, 3)])
 def test_speciesnet_classifier_pairs_each_label_with_its_score(
     colour_images, conf_limit, count, build_speciesnet_classifier
 ):
     """Each score belongs to the taxonomy of its label index, not of its position in the SDK's
-    score order; the result holds the labels >= conf_limit, sorted."""
+    score order, and labels that differ only in their uuid are one entry with their summed
+    score; the result holds the taxa >= conf_limit, sorted."""
     classifications = build_speciesnet_classifier(conf_limit=conf_limit).predict(
         colour_images[0]
     )
 
     assert [c.confidence for c in classifications] == pytest.approx(
-        [0.4, 0.3, 0.15, 0.1, 0.05][:count]
+        [0.45, 0.4, 0.1, 0.05][:count]
     )
     assert [c.model_dump(exclude={"confidence"}) for c in classifications] == [
-        SPECIESNET_TAXA[index].model_dump() for index in [1, 3, 0, 4, 2][:count]
+        taxon.model_dump()
+        for taxon in [
+            SCIURIDAE,
+            SPECIESNET_TAXA[1],
+            SPECIESNET_TAXA[4],
+            SPECIESNET_TAXA[2],
+        ][:count]
     ]
 
 
@@ -510,25 +517,110 @@ def labelled_scores(draw):
 @PROPERTY_SETTINGS
 @given(case=labelled_scores(), conf_limit=st.floats(0.0, 1.0, width=32))
 def test_speciesnet_classifier_reorders_and_filters_any_scores(
-    colour_images, case, conf_limit, build_speciesnet_classifier
+    colour_images, case, conf_limit, build_speciesnet_classifier, payload_checks
 ):
-    """For any labels and scores (ties included): the classifications are exactly the labels
-    with score >= conf_limit, descending with ties in label order. The SDK's softmax scores are
-    taken as given, so the drawn scores need not sum to 1."""
+    """For any labels and scores (ties included): at conf_limit 0 every labelled taxon is
+    listed with its summed score, descending with ties in label order. If any sum passes
+    conf_limit, the classifications are exactly those entries, otherwise only rolled-up
+    entries >= conf_limit. The SDK's softmax scores are taken as given, so the drawn scores need
+    not sum to 1."""
     labels, scores = case
-    classifications = build_speciesnet_classifier(
-        labels=labels, scores=scores, conf_limit=conf_limit
-    ).predict(colour_images[0])
-
-    # sorted() is stable, so ties keep the label order
-    expected = sorted(
-        (i for i, score in enumerate(scores) if score >= conf_limit),
-        key=lambda i: -scores[i],
-    )
-    assert [c.confidence for c in classifications] == [scores[i] for i in expected]
-    assert [(c.genus, c.common_name) for c in classifications] == [
-        (f"genus{i % 3}", f"name{i % 3}") for i in expected
+    classifications, everything = [
+        build_speciesnet_classifier(
+            labels=labels, scores=scores, conf_limit=limit
+        ).predict(colour_images[0])
+        for limit in (conf_limit, 0.0)
     ]
+
+    taxa = [
+        Taxon(
+            class_name="mammalia",
+            order="rodentia",
+            family="muridae",
+            genus=label.split(";")[4],
+            common_name=label.split(";")[6],
+        )
+        for label in labels
+    ]
+    payload_checks.each_taxon_once(everything, taxa, scores)
+    passing = payload_checks.reaching(everything, conf_limit)
+    if passing:
+        assert classifications == passing
+    else:
+        confidences = [c.confidence for c in classifications]
+        assert confidences == sorted(confidences, reverse=True)
+        payload_checks.all_reach(classifications, conf_limit)
+        assert all(c.species is None and c.common_name is None for c in classifications)
+
+
+def test_speciesnet_classifier_merges_labels_that_differ_only_in_their_uuid(
+    colour_images, build_speciesnet_classifier
+):
+    """Neither sciuridae label passes on its own, their common taxon does with both scores."""
+    (merged,) = build_speciesnet_classifier(conf_limit=0.42).predict(colour_images[0])
+
+    assert merged.model_dump(exclude={"confidence"}) == SCIURIDAE.model_dump()
+    assert merged.confidence == pytest.approx(0.45)
+
+
+def test_speciesnet_classifier_rolls_up_when_no_class_passes(
+    colour_images, build_speciesnet_classifier
+):
+    """No taxon passes on its own: the label taxonomy is summed upward, here to the order of
+    the muridae and sciuridae classes."""
+    (rolled_up,) = build_speciesnet_classifier(conf_limit=0.5).predict(colour_images[0])
+
+    order = Taxon(class_name="mammalia", order="rodentia")
+    assert rolled_up.model_dump(exclude={"confidence"}) == order.model_dump()
+    assert rolled_up.confidence == pytest.approx(0.85)
+
+
+def _label_line(index: int, taxon: Taxon) -> str:
+    """The SDK label line of a taxon (which has no kingdom or phylum field)."""
+    fields = (
+        taxon.class_name,
+        taxon.order,
+        taxon.family,
+        taxon.genus,
+        taxon.species,
+        taxon.common_name,
+    )
+    return ";".join([f"u{index}", *(field or "" for field in fields)])
+
+
+@PROPERTY_SETTINGS
+@given(case=TaxonomyKit.weighted_taxa(), data=st.data())
+def test_speciesnet_classifier_reports_passing_classes_or_one_higher_level(
+    colour_images, case, data, build_speciesnet_classifier, payload_checks, taxonomy
+):
+    """For any gap-free hierarchy and normalised probabilities: if taxa pass conf_limit, they
+    are the result, as without a rollup; otherwise all entries pass it and share one rank depth."""
+    drawn_taxa, weights = case
+    taxa = [
+        taxon.model_copy(update={"kingdom": None, "phylum": None})
+        for taxon in drawn_taxa
+    ]
+    labels = [_label_line(index, taxon) for index, taxon in enumerate(taxa)]
+    total = sum(weights)
+    conf_limit = (
+        data.draw(st.integers(0, total - 1), label="limit weight") + 0.5
+    ) / total
+    scores = taxonomy.probability_vector(weights).tolist()
+    classifications, everything = [
+        build_speciesnet_classifier(
+            labels=labels, scores=scores, conf_limit=limit
+        ).predict(colour_images[0])
+        for limit in (conf_limit, 0.0)
+    ]
+
+    payload_checks.each_taxon_once(everything, taxa, scores)
+    passing = [c for c in everything if c.confidence >= conf_limit]
+    if passing:
+        assert classifications == passing
+    else:
+        payload_checks.all_reach(classifications, conf_limit)
+        assert len({taxonomy.deepest_rank(c) for c in classifications}) <= 1
+        assert all(c.species is None and c.common_name is None for c in classifications)
 
 
 def test_speciesnet_classifier_asks_for_all_classes_of_the_whole_crop(
@@ -580,6 +672,16 @@ def test_speciesnet_classifier_rejects_duplicate_label_lines(
     duplicated = "u0;mammalia;rodentia;muridae;rattus;rattus;house rat"
     with pytest.raises(ValueError, match="unique"):
         build_speciesnet_classifier(labels=[duplicated, duplicated], scores=[0.5, 0.5])
+
+
+def test_speciesnet_classifier_rejects_a_taxonomy_gap(build_speciesnet_classifier):
+    """A label with an order and a genus but no family is a gap; the error names the class index
+    and the missing rank."""
+    with pytest.raises(ValueError, match="class index 1 has a gap: family"):
+        build_speciesnet_classifier(
+            labels=["u0;;;;;;blank", "u1;mammalia;rodentia;;rattus;;"],
+            scores=[0.5, 0.5],
+        )
 
 
 def _incomplete_info_json(*args, **kwargs):
