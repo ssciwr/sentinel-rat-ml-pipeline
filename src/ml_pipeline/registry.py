@@ -56,7 +56,7 @@ class ModelRegistry:
                 f"a model config must be a mapping, got {type(values).__name__}"
             )
         name = values.get("type")
-        # config files can hold anything, also unhashable values, which a dict cannot test
+        # uploaded configs can hold anything, also unhashable values, which a dict cannot test
         if not isinstance(name, str) or name not in cls.TYPES:
             raise ValueError(
                 f"config key `type` must be one of {', '.join(cls.TYPES)}; got {name!r}"

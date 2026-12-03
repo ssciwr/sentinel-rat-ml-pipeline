@@ -24,7 +24,7 @@ class ConfigSource:
 
     Attributes:
         values: The config mapping (the YAML keys, including `type`).
-        source: The config file path.
+        source: The config file path, or `"request"` for a config uploaded by the client.
     """
 
     values: dict[str, Any]
@@ -48,12 +48,24 @@ class ConfigSource:
         """
         return cls(values=read_config(path), source=str(path))
 
+    @classmethod
+    def from_request(cls, values: Mapping[str, Any]) -> Self:
+        """Take a config uploaded by the client.
+
+        Args:
+            values: The uploaded config mapping.
+
+        Returns:
+            A copy of it, with `"request"` as source.
+        """
+        return cls(values=dict(values), source="request")
+
 
 @dataclass(frozen=True)
 class Session:
     """The running detector and classifier, the configs they were built from, and when.
 
-    Built with `build`.
+    Built with `build`; a new session replaces the old one as a whole.
 
     Attributes:
         detector: The running detector.

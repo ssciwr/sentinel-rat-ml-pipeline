@@ -26,24 +26,21 @@ from ml_pipeline.session.session import (
 from tests.support.tiny_models import TinyClassifier, TinyDetector
 
 
-@pytest.fixture
-def config_file(tmp_path, model_kit):
-    """A writer of config mappings to files, giving the `ConfigSource` read from the file."""
-
-    def config_file(name: str, values: dict) -> ConfigSource:
-        """Write the values to `<name>.yaml` and read that file."""
-        path = model_kit.write_config(tmp_path / f"{name}.yaml", values)
-        return ConfigSource.from_file(path)
-
-    return config_file
-
-
 def test_config_source_from_file_keeps_values_and_path(service_configs):
     """A config read from a file keeps its parsed mapping and names the file as its source."""
     detector_config, _ = service_configs
     config = ConfigSource.from_file(detector_config)
     assert config.values == yaml.safe_load(detector_config.read_text())
     assert config.source == str(detector_config)
+
+
+def test_config_source_from_request_keeps_values(service_configs):
+    """An uploaded config keeps its mapping; its source is the request."""
+    detector_config, _ = service_configs
+    values = read_config(detector_config)
+    config = ConfigSource.from_request(values)
+    assert config.values == values
+    assert config.source == "request"
 
 
 def test_config_source_from_missing_file_raises(tmp_path):
@@ -87,35 +84,29 @@ def test_session_rejects_a_model_of_the_wrong_kind(
         )
 
 
-def test_wrong_kind_is_rejected_before_any_model_is_loaded(
-    make_meta, tiny_service, config_file
-):
+def test_wrong_kind_is_rejected_before_any_model_is_loaded(make_meta, tiny_service):
     """A config of the wrong kind fails on its `type`, before any model is loaded."""
     built = []
 
     with pytest.raises(TypeError):
         Session.build(
-            config_file("detector", _fake_values("FakeDetector")),
-            config_file("classifier", _fake_values("FakeDetector")),
+            _fake_source("FakeDetector"),
+            _fake_source("FakeDetector"),
             _fake_lookup(make_meta(), built, tiny_service),
         )
 
     assert built == []
 
 
-def test_both_configs_are_validated_before_any_model_is_loaded(
-    make_meta, tiny_service, config_file
-):
+def test_both_configs_are_validated_before_any_model_is_loaded(make_meta, tiny_service):
     """With a valid detector config and a classifier with an invalid `conf_limit`, the
     classifier's config error is raised and not even the detector is loaded."""
     built = []
 
     with pytest.raises(SessionConfigError, match="conf_limit"):
         build_session(
-            config_file("detector", _fake_values("FakeDetector")),
-            config_file(
-                "classifier", _fake_values("FakeClassifier") | {"conf_limit": 2.0}
-            ),
+            _fake_source("FakeDetector"),
+            _fake_source("FakeClassifier", conf_limit=2.0),
             _fake_lookup(make_meta(), built, tiny_service),
         )
 
@@ -155,30 +146,29 @@ def test_session_info_has_one_card_per_model(
     )
 
 
-def test_detector_card_shows_labels_after_label_map(service_configs, config_file):
+def test_detector_card_shows_labels_after_label_map(service_configs):
     """The card lists the labels the detector returns, i.e. with label_map applied."""
     detector_config, classifier_config = service_configs
     values = read_config(detector_config) | {"label_map": {"human": "person"}}
-    relabelled = config_file("relabelled", values)
 
     session = Session.build(
-        relabelled,
+        ConfigSource.from_request(values),
         ConfigSource.from_file(classifier_config),
         ModelRegistry.lookup,
     )
 
     detector_card = session.info().models[0]
     assert detector_card.labels == ["animal", "person"]
-    assert detector_card.source == relabelled.source
+    assert detector_card.source == "request"
 
 
-def test_detector_card_lists_merged_labels_once(service_configs, config_file):
+def test_detector_card_lists_merged_labels_once(service_configs):
     """If label_map merges labels, each returned label is listed once."""
     detector_config, classifier_config = service_configs
     values = read_config(detector_config) | {"label_map": {"human": "animal"}}
 
     session = Session.build(
-        config_file("merged", values),
+        ConfigSource.from_request(values),
         ConfigSource.from_file(classifier_config),
         ModelRegistry.lookup,
     )
@@ -197,35 +187,31 @@ def _renaming_detector_values(detector_config, new_name: str) -> dict:
     suppress_health_check=[HealthCheck.function_scoped_fixture],
 )
 @given(new_name=st.text(min_size=1).filter(lambda name: name != "animal"))
-def test_detector_that_renames_animal_is_rejected(
-    service_configs, config_file, new_name
-):
+def test_detector_that_renames_animal_is_rejected(service_configs, new_name):
     """Only `animal` detections are classified, so a detector whose output labels lack
     `animal` is a SessionConfigError naming it, whatever the new label is."""
     detector_config, classifier_config = service_configs
 
     with pytest.raises(SessionConfigError, match="animal"):
         build_session(
-            config_file(
-                "renaming", _renaming_detector_values(detector_config, new_name)
+            ConfigSource.from_request(
+                _renaming_detector_values(detector_config, new_name)
             ),
             ConfigSource.from_file(classifier_config),
             ModelRegistry.lookup,
         )
 
 
-def test_animal_check_runs_before_the_classifier_is_loaded(
-    make_meta, tiny_service, config_file
-):
+def test_animal_check_runs_before_the_classifier_is_loaded(make_meta, tiny_service):
     """With a detector that renames `animal`, the error is the `animal` one and the classifier
     is never loaded."""
     built = []
-    renaming = _fake_values("FakeDetector") | {"label_map": {"animal": "critter"}}
+    renaming = _fake_source("FakeDetector", label_map={"animal": "critter"})
 
     with pytest.raises(SessionConfigError, match="animal"):
         build_session(
-            config_file("detector", renaming),
-            config_file("classifier", _fake_values("FakeClassifier")),
+            renaming,
+            _fake_source("FakeClassifier"),
             _fake_lookup(make_meta(), built, tiny_service),
         )
 
@@ -282,25 +268,25 @@ def _failing_lookup(error: Exception):
 
 
 @pytest.mark.parametrize("error_type", [OSError, ImportError, RuntimeError])
-def test_model_that_fails_to_build_is_a_session_config_error(config_file, error_type):
+def test_model_that_fails_to_build_is_a_session_config_error(error_type):
     """A valid config whose model cannot be built (weights not loadable or downloadable,
     backend library missing or failing) is a SessionConfigError naming the error type."""
     with pytest.raises(SessionConfigError, match=f"{error_type.__name__}: no weights"):
         build_session(
-            config_file("detector", _fake_values("FakeDetector")),
-            config_file("classifier", _fake_values("FakeClassifier")),
+            _fake_source("FakeDetector"),
+            _fake_source("FakeClassifier"),
             _failing_lookup(error_type("no weights")),
         )
 
 
-def test_weights_download_error_passes_through_build_session(config_file):
+def test_weights_download_error_passes_through_build_session():
     """A failed Hub download is no config error: build_session lets it through unwrapped."""
     error = WeightsDownloadError("cannot download the weights")
 
     with pytest.raises(WeightsDownloadError) as raised:
         build_session(
-            config_file("detector", _fake_values("FakeDetector")),
-            config_file("classifier", _fake_values("FakeClassifier")),
+            _fake_source("FakeDetector"),
+            _fake_source("FakeClassifier"),
             _failing_lookup(error),
         )
 
@@ -358,21 +344,20 @@ def _fake_lookup(meta, built: list[str], tiny_service):
     return lambda values: types[values["type"]]
 
 
-def _fake_values(model_type: str) -> dict:
-    """The config mapping of a fake model type."""
-    return {"type": model_type, "conf_limit": 0.5}
+def _fake_source(model_type: str, **overrides) -> ConfigSource:
+    """An uploaded config of a fake model type, with the given additions and overrides."""
+    values = {"type": model_type, "conf_limit": 0.5}
+    return ConfigSource.from_request(values | overrides)
 
 
-def test_session_resolves_types_only_through_the_given_lookup(
-    make_meta, tiny_service, config_file
-):
+def test_session_resolves_types_only_through_the_given_lookup(make_meta, tiny_service):
     """Model types unknown to the real registry build, as the given lookup names their
     classes."""
     built = []
 
     session = Session.build(
-        config_file("detector", _fake_values("FakeDetector")),
-        config_file("classifier", _fake_values("FakeClassifier")),
+        _fake_source("FakeDetector"),
+        _fake_source("FakeClassifier"),
         _fake_lookup(make_meta(), built, tiny_service),
     )
 

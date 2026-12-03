@@ -8,6 +8,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
 
+from ml_pipeline.api.schemas import SessionRequest
 from ml_pipeline.core.types import Classification, Taxon, Taxonomy
 from ml_pipeline.session.schemas import ClassifierCard, DetectorCard, SessionInfo
 from tests.support.taxonomy import TaxonomyKit
@@ -243,3 +244,20 @@ def test_model_card_role_is_fixed_by_its_type(card_type, card):
     """A detector card cannot claim the classifier role, nor the reverse."""
     with pytest.raises(ValidationError):
         card_type(**card)
+
+
+def test_session_request_configs_are_optional_mappings():
+    """Either role's config may be omitted; a given one must be a mapping."""
+    assert SessionRequest().detector is None
+    assert SessionRequest(classifier={"type": "OnnxClassifier"}).classifier == {
+        "type": "OnnxClassifier"
+    }
+    with pytest.raises(ValidationError):
+        SessionRequest(detector=["type", "OnnxDetector"])
+
+
+@pytest.mark.parametrize("key", ["detectr", "Detector", "classifiers"])
+def test_session_request_rejects_unknown_roles(key):
+    """A misspelled role is an error, not silently ignored (which would rebuild it from env)."""
+    with pytest.raises(ValidationError):
+        SessionRequest(**{key: {"type": "OnnxDetector"}})
