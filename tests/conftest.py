@@ -5,8 +5,30 @@ from pathlib import Path
 import pytest
 
 from ml_pipeline.config import settings
+from ml_pipeline.core.types import ModelInfo, ModelMeta
 
 IMAGES = ("hd-zoo-01/a.jpg", "hd-zoo-01/b.jpg")
+
+
+@pytest.fixture(scope="session")
+def make_meta():
+    """Factory of test model metadata; session scoped as it is stateless, so `@given` tests may use it."""
+
+    def _make_meta(
+        conf_limit: float = 0.1,
+        *,
+        weights: str = "test-weights",
+        card: str = "test card",
+    ) -> ModelMeta:
+        """Metadata of a test model, with the given confidence limit."""
+        return ModelMeta(
+            info=ModelInfo(name="tiny-model", version="0", description="test model"),
+            conf_limit=conf_limit,
+            weights=weights,
+            card=card,
+        )
+
+    return _make_meta
 
 
 @pytest.fixture

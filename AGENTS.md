@@ -7,8 +7,9 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 - Python 3.13 or later
 - FastAPI and Uvicorn for the HTTP service
 - Pydantic and pydantic-settings for schemas and settings
+- PyTorch for inference
 - uv for dependency management and Hatchling for packaging
-- pytest and pytest-cov for testing and coverage
+- pytest, pytest-cov, and Hypothesis for testing, coverage, and property-based testing
 - Docker for container builds
 
 ## Structure
@@ -17,6 +18,7 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 - `src/ml_pipeline/api/` contains the FastAPI routes.
 - `src/ml_pipeline/services/` contains the (simulated) detection, classification, analysis and image services.
 - `src/ml_pipeline/schemas/` contains the request and response schemas.
+- `src/ml_pipeline/core/` contains shared types (including the validated `Taxonomy`), the detector and classifier abstractions and the input image check.
 - `tests/` contains the tests. Shared fixtures live in `tests/conftest.py`.
 - `pyproject.toml` defines project metadata and dependencies.
 - `Dockerfile` builds the container from `requirements.txt`.
