@@ -3,14 +3,16 @@ FROM python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
-ENV PYTHONPATH=/app/src
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
+# copy over the project data
+COPY pyproject.toml .
 COPY src/ ./src/
+
+# install everything; CPU-only torch/torchvision: their +cpu wheels on the PyTorch index win over
+# PyPI's CUDA builds
+RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu .
 
 EXPOSE 8000
 
