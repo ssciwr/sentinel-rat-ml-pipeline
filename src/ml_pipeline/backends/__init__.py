@@ -1,0 +1,15 @@
+"""The model backends: build detectors and classifiers from configs and run them on one image.
+
+Every model follows one contract:
+
+- each backend class is a `core.Detector` or `core.Classifier` built from loaded artifacts by its
+  keyword-only constructor. Its `Config` class validates a config once; its `from_config`
+  classmethod only loads the artifacts the parsed config names and calls the constructor
+  (`ml_pipeline.registry` finds the class a config's `type` names);
+- `meta` (`ModelMeta`: info, confidence limit, weights, card) names the model in API responses;
+- `predict(image)` takes one RGB PIL image (loading files is the caller's job). Detectors
+  return labelled `Detection`s, classifiers return `Classification`s (of the classes that
+  reach the confidence limit or, if none does, of higher taxa, see `core.rollup`).
+
+There is no batching: every call processes one image. All inference runs on CPU.
+"""
