@@ -35,11 +35,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = [
-    "pytest>=8.3.0",
-    "pytest-cov>=5.0.0",
-    "hypothesis>=6.100",
-]
+dev = ["pytest>=8.3.0", "pytest-cov>=5.0.0", "hypothesis>=6.100", "docker>=7.2"]
 
 [build-system]
 requires = ["hatchling"]
@@ -60,7 +56,9 @@ markers = [
 root_package = "ml_pipeline"
 
 # Architectural rules that are not to be broken without good reason
-## entry -> features -> core, and the features don't import each other
+## 3 layers: entry -> features -> core, and the features don't import each other
+## so we have a kind of waterfall architecture as much as possible.
+## imports can still skip layers.
 [[tool.importlinter.contracts]]
 name = "layers"
 type = "layers"
@@ -93,7 +91,7 @@ source_modules = [
 ]
 forbidden_modules = ["ml_pipeline.backends"]
 
-# opencv: ultralytics and yolov5 require the GUI build `opencv-python`, roboflow the headless build;
+# opencv: ultralytics and yolov5 require the GUI build `opencv-python`, roboflow (another indirect dep) the headless build;
 # both install the same `cv2` module. The override drops the GUI build (it needs X11/GL system
 # libraries and is never used: no windows on a server), so `cv2` is always the headless build.
 # pip has no overrides, so the Dockerfile installs those system libraries instead.
@@ -105,7 +103,7 @@ required-environments = [
 ]
 
 # Inference runs on CPU only (no GPU on the servers atm), so torch/torchvision come from the
-# CPU-only PyTorch index instead of PyPI, whose linux wheels pull in ~45 nvidia-* CUDA packages.
+# CPU-only PyTorch index instead of PyPI, whose linux wheels pull in ~45 nvidia-* CUDA packages otherwise
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
 torchvision = { index = "pytorch-cpu" }

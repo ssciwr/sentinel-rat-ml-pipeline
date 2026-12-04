@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
+import docker
 import pytest
 
 from tests.e2e.service_container import ServiceContainer
@@ -10,11 +11,13 @@ from tests.support.onnx_bundles import OnnxBundles
 
 
 @pytest.fixture(scope="session")
-def start_container() -> Callable[[], ServiceContainer]:
+def start_container() -> Iterator[Callable[[], ServiceContainer]]:
     """Starter of containers that see `tests/data` as their watch folder; the image is built
-    once per test session."""
+    once per test session, and all containers share one Docker client."""
     ServiceContainer.build_image(Path(__file__).parents[2])
-    return lambda: ServiceContainer.start(Path(__file__).parents[1] / "data")
+    client = docker.from_env()
+    yield lambda: ServiceContainer.start(client, Path(__file__).parents[1] / "data")
+    client.close()
 
 
 @pytest.fixture(scope="session")

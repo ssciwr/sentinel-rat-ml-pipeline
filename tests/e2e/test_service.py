@@ -1,12 +1,14 @@
 """The built image, driven over HTTP. Run with `RUN_E2E=1`; needs Docker."""
 
 import os
+from pathlib import Path
 
 import pytest
 import yaml
 from ultralytics.utils import ROOT as ULTRALYTICS_ROOT
 
 from tests.e2e.service_container import ServiceContainer
+from tests.support.onnx_bundles import OnnxBundles
 from tests.support.taxonomy import TaxonomyKit
 
 pytestmark = [
@@ -235,3 +237,45 @@ def test_copied_bundles_build_a_session_again_after_a_restart(
     detector, classifier = _cards(after)
     assert detector["info"]["name"] == "e2e-detector"
     assert classifier["info"]["name"] == "e2e-classifier"
+
+
+def test_hub_classifier_recognises_the_rodent_behind_a_full_frame_detector(
+    service: ServiceContainer, onnx_bundles: OnnxBundles, tmp_path: Path
+) -> None:
+    repo = "MaHaWo/rodent_classifier_test"
+    revision = "731406b01ed7ce9258ab8ef4ddbc4d81da436c71"
+    # one `animal` box covering the whole image, so the classifier sees the image itself
+    detector = onnx_bundles.write_constant_bundle(
+        tmp_path / "detector",
+        role="detector",
+        info={"name": "e2e-full-frame-detector", "version": "1"},
+        classes=["animal"],
+        output=[[[0, 0, 1, 1, 0.875, 0]]],
+    )
+    target = "/models/e2e-full-frame-detector"
+    service.replace_folder(detector, target)
+    body = {
+        "detector": onnx_bundles.deployment(Path(target), "detector"),
+        "classifier": {
+            "type": "OnnxClassifier",
+            "hf_repo": repo,
+            "hf_revision": revision,
+            "conf_limit": 0.05,
+        },
+    }
+
+    _, classifier = _cards(service.request_json("POST", "/api/v1/session", json=body))
+
+    assert classifier["type"] == "OnnxClassifier"
+    assert classifier["num_classes"] == 20
+    assert classifier["weights"].startswith(f"hf:{repo}/")
+    assert classifier["weights"].endswith(f"@{revision}")
+
+    (result,) = _analyze(service, "rodent.jpg")
+
+    (detection,) = result["detections"]
+    assert detection["detected_class"] == "animal"
+    assert detection["bbox"] == {"x_min": 0, "y_min": 0, "x_max": 1, "y_max": 1}
+    top = max(detection["classifications"], key=lambda c: c["confidence"])
+    assert (top["genus"], top["species"]) == ("Mus", "musculus")
+    assert top["confidence"] == pytest.approx(0.7755, abs=0.01)
