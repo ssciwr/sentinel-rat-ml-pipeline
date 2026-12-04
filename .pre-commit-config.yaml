@@ -1,0 +1,22 @@
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    # Ruff version.
+    rev: v0.17.6
+    hooks:
+      # Run the linter.
+      - id: ruff-check
+        args: [--fix]
+      # Run the formatter.
+      - id: ruff-format
+
+  - repo: https://github.com/seddonym/import-linter
+    # import-linter version.
+    rev: v2.17
+    hooks:
+      # Check the layer contracts declared in pyproject.toml.
+      - id: import-linter
+        # The repo's hook is `system`; `python` makes pre-commit install import-linter itself.
+        language: python
+        # The project is not installed in that environment, so it is found through `src`.
+        entry: env PYTHONPATH=src lint-imports
+        files: ^(src/|pyproject\.toml$)
