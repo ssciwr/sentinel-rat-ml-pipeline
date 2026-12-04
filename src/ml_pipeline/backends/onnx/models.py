@@ -10,6 +10,7 @@ from PIL import Image
 from pydantic import model_validator
 
 from ml_pipeline.backends.onnx.bundle import OnnxBundle
+from ml_pipeline.backends.onnx.manifest import BoxCoordinates
 from ml_pipeline.backends.onnx.runtime import OnnxRunner
 from ml_pipeline.core.classifier import Classifier
 from ml_pipeline.core.config import (
@@ -156,14 +157,17 @@ class OnnxClassifier(Classifier):
 class OnnxDetector(Detector):
     """Detector with decoded `[1, K, 6]` rows of xyxy, probability and class index.
 
-    The graph and preprocessing must preserve box coordinates normalized to the original
-    image. Rows with a score of zero are padding. Class indices index the manifest labels.
-    Build it from a bundle with `from_config`.
+    The manifest declares the corners as relative (0-1) to the original image, whose geometry the
+    graph and preprocessing must then preserve or account for, or as pixels of the tensor fed to
+    the graph, whose preprocessing must then not crop, pad or flip. Rows with a score of zero
+    are padding. Class indices index the manifest labels. Build it from a bundle with
+    `from_config`.
 
     Args:
         meta: The model's metadata.
         runner: The prepared ONNX session and preprocessing.
         labels: The manifest labels in class index order.
+        box_coordinates: Units of the graph's box corners, as declared by the manifest.
         label_map: Renaming of the labels, see `Detector`.
     """
 
@@ -175,10 +179,12 @@ class OnnxDetector(Detector):
         meta: ModelMeta,
         runner: OnnxRunner,
         labels: Sequence[str],
+        box_coordinates: BoxCoordinates,
         label_map: Mapping[str, str],
     ):
         super().__init__(meta=meta, labels=labels, label_map=label_map)
         self.runner = runner
+        self.box_coordinates = box_coordinates
 
     @classmethod
     def from_config(cls, config: OnnxDetectorConfig) -> Self:
@@ -201,6 +207,7 @@ class OnnxDetector(Detector):
             meta=meta,
             runner=OnnxRunner(bundle.graph_path, bundle.manifest),
             labels=bundle.manifest.classes,
+            box_coordinates=bundle.manifest.output.box_coordinates,
             label_map=config.label_map,
         )
 
@@ -208,23 +215,22 @@ class OnnxDetector(Detector):
         self, image: Image.Image
     ) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
         """Detect boxes in one image and check the graph's output."""
-        rows = self.runner.run(self.runner.transform(image))[0]
+        tensor = self.runner.transform(image)
+        rows = self.runner.run(tensor)[0]
         if _outside_unit_interval(rows[:, 4]).any():
             raise ValueError("ONNX detector scores must lie in [0, 1]")
         # Mask computed once: padding (score 0) and rows below conf_limit are dropped here, and
         # only kept rows must carry valid boxes and class indices.
         kept = rows[(rows[:, 4] > 0) & (rows[:, 4] >= self.meta.conf_limit)]
+        # checked on the graph's own values: clipping would hide reversed corners
         self._check_kept_rows(kept)
+        xyxy = self._relative_corners(kept[:, :4], tensor.shape[-2:])
         labels = [self.labels[int(class_index)] for class_index in kept[:, 5].tolist()]
-        return kept[:, :4], kept[:, 4], labels
+        return xyxy, kept[:, 4], labels
 
     def _check_kept_rows(self, rows: torch.Tensor) -> None:
-        """Raise ValueError for kept rows with invalid boxes or class indices."""
+        """Raise ValueError for kept rows with reversed corners or invalid class indices."""
         xyxy, class_index = rows[:, :4], rows[:, 5]
-        if _outside_unit_interval(xyxy).any():
-            raise ValueError(
-                "detector box corners must lie in [0, 1] (relative coordinates)"
-            )
         if (xyxy[:, 0] > xyxy[:, 2]).any() or (xyxy[:, 1] > xyxy[:, 3]).any():
             raise ValueError("detector boxes must have x1 <= x2 and y1 <= y2")
         # NaN fails the integer test, so it is rejected, too
@@ -237,3 +243,24 @@ class OnnxDetector(Detector):
             raise ValueError(
                 f"detector class indices must be integers in [0, {len(self.labels)})"
             )
+
+    def _relative_corners(
+        self, xyxy: torch.Tensor, input_size: Sequence[int]
+    ) -> torch.Tensor:
+        """Check `[K, 4]` corners in the manifest's units and return them relative (0-1).
+        `input_size` is the (height, width) of the tensor fed to the graph."""
+        if self.box_coordinates == "relative":
+            if _outside_unit_interval(xyxy).any():
+                raise ValueError(
+                    "detector box corners must lie in [0, 1] (relative coordinates)"
+                )
+            return xyxy
+        elif self.box_coordinates == "input_pixels":
+            if xyxy.isnan().any():
+                raise ValueError("detector box corners must not be NaN")
+            height, width = input_size
+            # Clipped, not rejected: raw exports do not clip their boxes, so a corner may lie
+            # just beyond the input (e.g. 640.70 in an input 640 wide).
+            return (xyxy / xyxy.new_tensor([width, height, width, height])).clamp(0, 1)
+        else:
+            raise ValueError(f"unknown box coordinates {self.box_coordinates!r}")

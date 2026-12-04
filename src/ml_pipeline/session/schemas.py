@@ -1,4 +1,4 @@
-"""Schemas of the session endpoints: model cards of the running models and new-session requests."""
+"""Schemas of the session endpoints: model cards of the running models."""
 
 from datetime import datetime
 from typing import Annotated, Literal

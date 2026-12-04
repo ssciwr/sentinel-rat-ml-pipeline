@@ -4,7 +4,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Self
 
+# the clients of the SDK's downloads: requests (Kaggle, GitHub) and httpx2 (Hugging Face Hub)
+import httpx2
+import requests
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
+from kagglehub.exceptions import DataCorruptionError
 from PIL import Image
 from pydantic import field_validator, model_validator
 from speciesnet.classifier import SpeciesNetClassifier
@@ -19,6 +24,7 @@ from ml_pipeline.core.config import (
     ModelConfig,
 )
 from ml_pipeline.core.detector import Detector
+from ml_pipeline.core.errors import WeightsDownloadError
 from ml_pipeline.core.types import DEVICE, ModelMeta, Taxon, Taxonomy
 from ml_pipeline.core.weights import WeightsFileConfig, make_meta
 
@@ -33,6 +39,7 @@ def _construct_sdk(sdk_class: type, weights: str | Path, **kwargs) -> Any:
 
     Raises:
         ValueError: A local model folder's info.json lacks an entry.
+        WeightsDownloadError: A download inside the SDK failed.
     """
     try:
         return sdk_class(str(weights), **kwargs)
@@ -40,6 +47,18 @@ def _construct_sdk(sdk_class: type, weights: str | Path, **kwargs) -> Any:
         # anticipated: a local model folder whose info.json lacks an entry
         raise ValueError(
             f"SpeciesNet model {weights}: info.json lacks {error}"
+        ) from error
+    except (
+        requests.RequestException,
+        httpx2.HTTPError,
+        LocalEntryNotFoundError,
+        DataCorruptionError,
+    ) as error:
+        # anticipated: a download failed. Listed one by one because other OSErrors, such as a
+        # file missing in a local model folder, are config errors; LocalEntryNotFoundError
+        # (an `hf:` id that is neither reachable nor cached) is no httpx2 error
+        raise WeightsDownloadError(
+            f"cannot download SpeciesNet model {weights}: {error}"
         ) from error
 
 
@@ -165,6 +184,7 @@ class SpeciesnetDetector(Detector):
         Raises:
             ValueError: A model folder whose info.json lacks an entry, or `label_map` has keys
                 that are not in `LABELS`.
+            WeightsDownloadError: A download inside the SDK failed.
         """
         sdk = _construct_sdk(SpeciesNetDetector, config.model_path)
         # The SDK picks cuda/mps/cpu itself and has no device argument; `predict` reads these
@@ -255,6 +275,7 @@ class SpeciesnetClassifier(Classifier):
         Raises:
             ValueError: A model folder whose info.json lacks an entry, or an invalid model (see
                 the class).
+            WeightsDownloadError: A download inside the SDK failed.
         """
         sdk = _construct_sdk(SpeciesNetClassifier, config.model_path, device=DEVICE)
         return cls(meta=make_meta(config), sdk=sdk)

@@ -2,4 +2,4 @@
 
 
 class WeightsDownloadError(Exception):
-    """Model artifacts could not be downloaded from the Hugging Face Hub."""
+    """Model artifacts could not be downloaded."""

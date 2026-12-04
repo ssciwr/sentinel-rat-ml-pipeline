@@ -23,9 +23,9 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 - `src/ml_pipeline/backends/` contains the detector and classifier implementations (YOLO, SpeciesNet, ONNX), and `src/ml_pipeline/registry.py` the table of model types.
 - `src/ml_pipeline/analysis/` contains the analysis pipeline (detect, crop, classify), image loading and the `/analyze` response schemas.
 - `src/ml_pipeline/session/` contains the session of running models, its config sources and the session response schemas.
-- `src/ml_pipeline/core/` contains shared types (including the validated `Taxonomy`), the detector and classifier abstractions, the model config bases and config file reading, model types, torchvision transforms, model weights, errors, Hugging Face Hub download and taxonomy rollup.
+- `src/ml_pipeline/core/` contains shared types (including the validated `Taxonomy`), the detector and classifier abstractions, the model config bases and config file reading, model types, the input image check, torchvision transforms, model weights, errors, Hugging Face Hub download and taxonomy rollup.
 - `configs/` contains baseline SpeciesNet detector and classifier YAML configs.
-- `tests/` contains unit, property-based, and integration tests. Shared fixtures live in `tests/conftest.py`; the helper classes and strategies behind them live in `tests/support/`.
+- `tests/` contains unit, property-based, and integration tests. Shared fixtures live in `tests/conftest.py`; the helper classes and strategies behind them live in `tests/support/`. The test-only fake backend lives in `tests/support/tiny_models.py`.
 - `pyproject.toml` defines project metadata and dependencies.
 - `Dockerfile` builds the container, installing the runtime dependencies declared in `pyproject.toml`.
 
@@ -50,9 +50,12 @@ Check the layer contracts with `pre-commit run import-linter --all-files`.
 
 The YOLO tests download small pretrained weights on first use. To include real SpeciesNet inference tests, run `RUN_SPECIESNET_INTEGRATION=1 uv run --extra dev pytest`.
 
+The end-to-end tests of the Docker image (`tests/e2e/`) run with `RUN_E2E=1 uv run --extra dev pytest tests/e2e`.
+
 ## Restrictions
 
 - do not commit anything to git unless told so explicitly
+- never add AI attribution to commits or pull requests: no `Co-Authored-By` trailers, "Generated with" lines or AI author names. Everything in the repository is under the human's name only
 - never commit secrets into git, e.g., API keys
 - never edit code without asking first and giving a clear step-by-step plan first
 - never modify the data in the ./datasets directory unless explicitly told to do so. It contains the data of the project in various stages or. processing and must hence be held sacred! If told to modify it, raise the concern that this is normally forbidden first, plan out a step-by-step workflow and ask for explicit permission to execute it first.

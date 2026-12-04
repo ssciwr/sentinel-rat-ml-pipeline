@@ -22,6 +22,9 @@ dependencies = [
     "onnx>=1.19.0",
     "onnxruntime>=1.31.1",
     "ultralytics>=8.4.215",
+    # without it, ultralytics' patched Image.open raises ModuleNotFoundError for a file Pillow
+    # cannot identify (auto-install off), or installs it at runtime (auto-install on)
+    "pi-heif",
     "huggingface_hub>=1.0",
     "pyyaml>=6.0",
     "speciesnet>=5.0.6",
@@ -50,6 +53,7 @@ packages = ["src/ml_pipeline"]
 testpaths = ["tests"]
 markers = [
     "speciesnet_integration: opt-in test using real SpeciesNet inference and model weights (set RUN_SPECIESNET_INTEGRATION=1)",
+    "e2e: opt-in end-to-end test of the built Docker image over HTTP (set RUN_E2E=1)",
 ]
 
 [tool.importlinter]

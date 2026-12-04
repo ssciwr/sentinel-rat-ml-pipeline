@@ -143,11 +143,14 @@ BUILD_SESSION_SCRIPT = (
 
 
 def test_an_onnx_session_imports_neither_ultralytics_nor_speciesnet(
-    service_configs, tmp_path
+    onnx_env_configs, tmp_path
 ):
     """Running ONNX models loads only the ONNX backend."""
     _assert_runs_without_importing(
-        BUILD_SESSION_SCRIPT, ("ultralytics", "speciesnet"), tmp_path, *service_configs
+        BUILD_SESSION_SCRIPT,
+        ("ultralytics", "speciesnet"),
+        tmp_path,
+        *onnx_env_configs,
     )
 
 

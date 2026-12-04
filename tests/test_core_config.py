@@ -1,7 +1,5 @@
 """Tests for the model config bases and config files (`ml_pipeline.core.config`)."""
 
-from pathlib import Path
-
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -143,9 +141,9 @@ def test_classifier_config_has_no_label_map(assert_rejected):
 # ------------------------------------------------------------------------ config files
 
 
-def test_read_config_returns_the_mapping(tmp_path, model_kit, onnx_bundles):
-    """Read a YAML selector as its original mapping including type."""
-    config = onnx_bundles.deployment(Path("bundle"), "classifier", 0.0)
+def test_read_config_returns_the_mapping(tmp_path, model_kit):
+    """Read a YAML config as its original mapping including type."""
+    config = {"type": "SpeciesnetClassifier", "model_path": "model", "conf_limit": 0.0}
     assert read_config(model_kit.write_config(tmp_path / "cls.yaml", config)) == config
 
 

@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Literal
 
 import pytest
@@ -11,10 +10,10 @@ import yaml
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from ml_pipeline.backends.onnx.models import OnnxClassifier, OnnxDetector
 from ml_pipeline.core.classifier import Classifier
 from ml_pipeline.core.config import ClassifierConfig, DetectorConfig, read_config
 from ml_pipeline.core.detector import Detector
+from ml_pipeline.core.errors import WeightsDownloadError
 from ml_pipeline.core.types import ModelInfo, Taxonomy
 from ml_pipeline.registry import ModelRegistry
 from ml_pipeline.session.schemas import ClassifierCard, DetectorCard, SessionInfo
@@ -24,7 +23,7 @@ from ml_pipeline.session.session import (
     SessionConfigError,
     build_session,
 )
-from tests.support.tiny_service import TinyService
+from tests.support.tiny_models import TinyClassifier, TinyDetector
 
 
 def test_config_source_from_file_keeps_values_and_path(service_configs):
@@ -54,8 +53,8 @@ def test_session_holds_models_and_configs(service_session, service_configs):
     """A built session holds both models, the configs they were built from and its UTC
     creation time."""
     detector_config, classifier_config = service_configs
-    assert type(service_session.detector) is OnnxDetector
-    assert type(service_session.classifier) is OnnxClassifier
+    assert type(service_session.detector) is TinyDetector
+    assert type(service_session.classifier) is TinyClassifier
     assert service_session.detector_config.source == str(detector_config)
     assert service_session.classifier_config.source == str(classifier_config)
     assert isinstance(service_session.created_at, datetime)
@@ -85,54 +84,33 @@ def test_session_rejects_a_model_of_the_wrong_kind(
         )
 
 
-def test_wrong_kind_is_rejected_before_any_model_is_loaded(service_configs, tmp_path):
-    """A config of the wrong kind fails on its `type`, before the other config's (here missing)
-    weights would be loaded."""
-    detector_config, _ = service_configs
-    classifier_values = read_config(detector_config)
-    detector_values = classifier_values | {"bundle_path": str(tmp_path / "missing")}
+def test_wrong_kind_is_rejected_before_any_model_is_loaded(make_meta, tiny_service):
+    """A config of the wrong kind fails on its `type`, before any model is loaded."""
+    built = []
+
     with pytest.raises(TypeError):
         Session.build(
-            ConfigSource.from_request(detector_values),
-            ConfigSource.from_request(classifier_values),
-            ModelRegistry.lookup,
+            _fake_source("FakeDetector"),
+            _fake_source("FakeDetector"),
+            _fake_lookup(make_meta(), built, tiny_service),
         )
 
+    assert built == []
 
-@pytest.mark.parametrize(
-    "detector_values",
-    [
-        {
-            "type": "OnnxDetector",
-            "bundle_path": "/nonexistent/detector_bundle",
-            "conf_limit": 0.5,
-        },
-        {
-            "type": "YoloDetector",
-            "info": TinyService.DETECTOR_INFO,
-            "model_path": "/nonexistent/detector.pt",
-            "preprocessing": {},
-            "conf_limit": 0.5,
-        },
-    ],
-    ids=["onnx", "yolo"],
-)
-def test_both_configs_are_validated_before_any_model_is_loaded(
-    service_configs, detector_values
-):
-    """With a detector whose weights are missing and a classifier with an invalid
-    `conf_limit`, the error is the classifier's config error, not the missing file."""
-    _, classifier_config = service_configs
-    classifier_values = read_config(classifier_config) | {"conf_limit": 2.0}
 
-    with pytest.raises(SessionConfigError, match="conf_limit") as error:
+def test_both_configs_are_validated_before_any_model_is_loaded(make_meta, tiny_service):
+    """With a valid detector config and a classifier with an invalid `conf_limit`, the
+    classifier's config error is raised and not even the detector is loaded."""
+    built = []
+
+    with pytest.raises(SessionConfigError, match="conf_limit"):
         build_session(
-            ConfigSource.from_request(detector_values),
-            ConfigSource.from_request(classifier_values),
-            ModelRegistry.lookup,
+            _fake_source("FakeDetector"),
+            _fake_source("FakeClassifier", conf_limit=2.0),
+            _fake_lookup(make_meta(), built, tiny_service),
         )
 
-    assert "FileNotFoundError" not in str(error.value)
+    assert built == []
 
 
 def test_session_info_has_one_card_per_model(
@@ -141,9 +119,6 @@ def test_session_info_has_one_card_per_model(
     """The model cards describe the running detector and classifier, detector first."""
     detector_config, classifier_config = service_configs
 
-    detector_dir = Path(read_config(detector_config)["bundle_path"])
-    classifier_dir = Path(read_config(classifier_config)["bundle_path"])
-
     info = service_session.info()
 
     assert isinstance(info, SessionInfo)
@@ -151,22 +126,22 @@ def test_session_info_has_one_card_per_model(
     detector_card, classifier_card = info.models
     assert detector_card == DetectorCard(
         role="detector",
-        type="OnnxDetector",
+        type="TinyDetector",
         info=ModelInfo(**tiny_service.DETECTOR_INFO),
         source=str(detector_config),
         conf_limit=0.5,
-        weights=str(detector_dir / "model.onnx"),
-        card=(detector_dir / "README.md").read_text(),
+        weights="tiny:tiny-detector",
+        card="# tiny-detector\n",
         labels=tiny_service.DETECTOR_LABELS,
     )
     assert classifier_card == ClassifierCard(
         role="classifier",
-        type="OnnxClassifier",
+        type="TinyClassifier",
         info=ModelInfo(**tiny_service.CLASSIFIER_INFO),
         source=str(classifier_config),
         conf_limit=0.05,
-        weights=str(classifier_dir / "model.onnx"),
-        card=(classifier_dir / "README.md").read_text(),
+        weights="tiny:tiny-classifier",
+        card="# tiny-classifier\n",
         num_classes=len(tiny_service.COLOUR_TAXA),
     )
 
@@ -227,24 +202,20 @@ def test_detector_that_renames_animal_is_rejected(service_configs, new_name):
         )
 
 
-def test_animal_check_runs_before_the_classifier_is_loaded(service_configs):
-    """With a detector that renames `animal` and a classifier whose weights are missing, the
-    error is the `animal` one, not the missing file."""
-    detector_config, classifier_config = service_configs
-    classifier_values = read_config(classifier_config) | {
-        "bundle_path": "/nonexistent/classifier_bundle"
-    }
+def test_animal_check_runs_before_the_classifier_is_loaded(make_meta, tiny_service):
+    """With a detector that renames `animal`, the error is the `animal` one and the classifier
+    is never loaded."""
+    built = []
+    renaming = _fake_source("FakeDetector", label_map={"animal": "critter"})
 
-    with pytest.raises(SessionConfigError, match="animal") as error:
+    with pytest.raises(SessionConfigError, match="animal"):
         build_session(
-            ConfigSource.from_request(
-                _renaming_detector_values(detector_config, "critter")
-            ),
-            ConfigSource.from_request(classifier_values),
-            ModelRegistry.lookup,
+            renaming,
+            _fake_source("FakeClassifier"),
+            _fake_lookup(make_meta(), built, tiny_service),
         )
 
-    assert "FileNotFoundError" not in str(error.value)
+    assert built == ["FakeDetector"]
 
 
 class _FakeDetectorConfig(DetectorConfig):
@@ -269,6 +240,57 @@ class _StubType:
     def load(self) -> type:
         """The model class."""
         return self.model_class
+
+
+def _failing_lookup(error: Exception):
+    """A lookup whose detector and classifier types fail to build with `error`."""
+
+    class FailingDetector(Detector):
+        """A detector whose weights cannot be loaded."""
+
+        Config = _FakeDetectorConfig
+
+        @classmethod
+        def from_config(cls, config):
+            """Fail to build."""
+            raise error
+
+    class FailingClassifier(Classifier):
+        """A classifier that is never reached, as the detector is built first."""
+
+        Config = _FakeClassifierConfig
+
+    types = {
+        "FakeDetector": _StubType(Detector, FailingDetector),
+        "FakeClassifier": _StubType(Classifier, FailingClassifier),
+    }
+    return lambda values: types[values["type"]]
+
+
+@pytest.mark.parametrize("error_type", [OSError, ImportError, RuntimeError])
+def test_model_that_fails_to_build_is_a_session_config_error(error_type):
+    """A valid config whose model cannot be built (weights not loadable,
+    backend library missing or failing) is a SessionConfigError naming the error type."""
+    with pytest.raises(SessionConfigError, match=f"{error_type.__name__}: no weights"):
+        build_session(
+            _fake_source("FakeDetector"),
+            _fake_source("FakeClassifier"),
+            _failing_lookup(error_type("no weights")),
+        )
+
+
+def test_weights_download_error_passes_through_build_session():
+    """A failed Hub download is no config error: build_session lets it through unwrapped."""
+    error = WeightsDownloadError("cannot download the weights")
+
+    with pytest.raises(WeightsDownloadError) as raised:
+        build_session(
+            _fake_source("FakeDetector"),
+            _fake_source("FakeClassifier"),
+            _failing_lookup(error),
+        )
+
+    assert raised.value is error
 
 
 def _fake_lookup(meta, built: list[str], tiny_service):
@@ -322,9 +344,10 @@ def _fake_lookup(meta, built: list[str], tiny_service):
     return lambda values: types[values["type"]]
 
 
-def _fake_source(model_type: str) -> ConfigSource:
-    """An uploaded config of a fake model type."""
-    return ConfigSource.from_request({"type": model_type, "conf_limit": 0.5})
+def _fake_source(model_type: str, **overrides) -> ConfigSource:
+    """An uploaded config of a fake model type, with the given additions and overrides."""
+    values = {"type": model_type, "conf_limit": 0.5}
+    return ConfigSource.from_request(values | overrides)
 
 
 def test_session_resolves_types_only_through_the_given_lookup(make_meta, tiny_service):

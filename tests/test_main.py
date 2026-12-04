@@ -5,6 +5,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+import requests
 import yaml
 from fastapi.testclient import TestClient
 from huggingface_hub import constants as hub_constants
@@ -13,8 +14,7 @@ import ml_pipeline.main
 from ml_pipeline.config import Settings
 from ml_pipeline.core.config import read_config
 from ml_pipeline.main import create_app, main
-from ml_pipeline.registry import ModelRegistry
-from ml_pipeline.session.session import ConfigSource, build_session
+from tests.support.tiny_models import TinyDetector
 from tests.support.tiny_service import TinyService
 
 CONFIGS_DIR = Path(__file__).parents[1] / "configs"
@@ -52,6 +52,16 @@ def test_health_endpoint(client) -> None:
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_root_endpoint_points_to_docs_and_health(client) -> None:
+    response = client.get("/")
+    assert response.status_code == 200
+    assert response.json() == {
+        "service": "ml-pipeline",
+        "docs": "/docs",
+        "health": "/health",
+    }
 
 
 # ------------------------------------------------------------------------------- analyze
@@ -254,17 +264,43 @@ def test_get_session_builds_it_from_the_env_settings_once(
     assert set(body) == {"created_at", "models"}
     detector_card, classifier_card = body["models"]
     assert detector_card["role"] == "detector"
-    assert detector_card["type"] == "OnnxDetector"
+    assert detector_card["type"] == "TinyDetector"
     assert detector_card["info"] == tiny_service.DETECTOR_INFO
     assert detector_card["source"] == str(detector_config)
     assert detector_card["labels"] == ["animal", "human"]
     assert classifier_card["role"] == "classifier"
-    assert classifier_card["type"] == "OnnxClassifier"
+    assert classifier_card["type"] == "TinyClassifier"
     assert classifier_card["info"] == tiny_service.CLASSIFIER_INFO
     assert classifier_card["source"] == str(classifier_config)
     assert classifier_card["num_classes"] == 3
     assert "num_classes" not in detector_card and "labels" not in classifier_card
     assert second.json() == body
+
+
+@pytest.fixture
+def offline_hub(monkeypatch, tmp_path) -> Path:
+    """Run the actual Hub client against an isolated, empty offline cache."""
+    cache = tmp_path / "hub"
+    monkeypatch.setattr(hub_constants, "HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)
+    return cache
+
+
+def _hub_classifier_values() -> dict:
+    """The config of an ONNX classifier bundle at a pinned Hub commit."""
+    return {
+        "type": "OnnxClassifier",
+        "hf_repo": "org/rodent-models",
+        "hf_revision": "a" * 40,
+        "conf_limit": 0.5,
+    }
+
+
+def _install_pinned_bundle(cache: Path, bundle: Path) -> None:
+    """Populate the isolated cache with the bundle at the commit the Hub config selects."""
+    revision = _hub_classifier_values()["hf_revision"]
+    snapshot = cache / "models--org--rodent-models" / "snapshots" / revision
+    shutil.copytree(bundle, snapshot)
 
 
 @pytest.fixture
@@ -281,30 +317,15 @@ def editable_configs(client, service_configs, tmp_path) -> tuple[Path, Path]:
     return copies
 
 
-def renamed_deployment(config: Path, bundle: Path, name: str) -> dict:
-    """Copy a bundle and return a config that selects it with new model identity.
-
-    Args:
-        config: Deployment selector of the original bundle.
-        bundle: Directory for the copy.
-        name: New model name written to the copy's manifest.
-
-    Returns:
-        Selector for the renamed copy.
-    """
-    deployment = read_config(config)
-    shutil.copytree(deployment["bundle_path"], bundle)
-    manifest = bundle / "config.yaml"
-    values = read_config(manifest)
-    values["info"]["name"] = name
-    manifest.write_text(yaml.safe_dump(values), encoding="utf-8")
-    return deployment | {"bundle_path": str(bundle)}
+def _renamed_values(config: Path, name: str) -> dict:
+    """The mapping of a config file, with a new model name."""
+    values = read_config(config)
+    return values | {"info": values["info"] | {"name": name}}
 
 
 def _rename_model(config: Path, name: str) -> None:
-    """Change the deployment file to point to a newly named model bundle."""
-    values = renamed_deployment(config, config.parent / name, name)
-    config.write_text(yaml.safe_dump(values), encoding="utf-8")
+    """Change the model name in a config file."""
+    config.write_text(yaml.safe_dump(_renamed_values(config, name)), encoding="utf-8")
 
 
 def test_post_session_without_body_rebuilds_both_from_the_env_config_files(
@@ -326,7 +347,7 @@ def test_post_session_without_body_rebuilds_both_from_the_env_config_files(
 
 
 def test_post_session_with_uploaded_config_switches_that_model(
-    client, service_configs, editable_configs, tmp_path
+    client, service_configs, editable_configs
 ) -> None:
     """An uploaded detector config replaces the detector; the omitted classifier is rebuilt from
     its env config file."""
@@ -334,11 +355,7 @@ def test_post_session_with_uploaded_config_switches_that_model(
     _, env_classifier_config = editable_configs
     client.get("/api/v1/session")
     _rename_model(env_classifier_config, "edited-classifier")
-    uploaded = renamed_deployment(
-        detector_config,
-        tmp_path / "relabelled-detector",
-        "relabelled-detector",
-    )
+    uploaded = _renamed_values(detector_config, "relabelled-detector")
     uploaded["label_map"] = {"human": "person"}
 
     response = client.post("/api/v1/session", json={"detector": uploaded})
@@ -372,48 +389,6 @@ def test_post_session_with_both_configs_needs_no_env(service_configs) -> None:
     ]
 
 
-def _hub_classifier_values(classifier_config: Path) -> dict:
-    """Select a pinned Hub copy of the local classifier bundle."""
-    values = read_config(classifier_config)
-    del values["bundle_path"]
-    return values | {"hf_repo": "org/rodent-models", "hf_revision": "a" * 40}
-
-
-@pytest.fixture
-def offline_hub(monkeypatch, tmp_path) -> Path:
-    """Run the actual Hub client against an isolated, empty offline cache."""
-    cache = tmp_path / "hub"
-    monkeypatch.setattr(hub_constants, "HF_HUB_CACHE", str(cache))
-    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)
-    return cache
-
-
-def _install_pinned_bundle(cache: Path, classifier_config: Path) -> None:
-    """Populate the isolated cache with the classifier bundle at the selected commit."""
-    revision = _hub_classifier_values(classifier_config)["hf_revision"]
-    snapshot = cache / "models--org--rodent-models" / "snapshots" / revision
-    shutil.copytree(read_config(classifier_config)["bundle_path"], snapshot)
-
-
-def test_post_session_with_hub_config_loads_the_pinned_bundle(
-    client, service_configs, offline_hub
-) -> None:
-    """The deployed model card names the graph in its pinned Hub bundle."""
-    _, classifier_config = service_configs
-    uploaded = _hub_classifier_values(classifier_config)
-    _install_pinned_bundle(offline_hub, classifier_config)
-
-    response = client.post("/api/v1/session", json={"classifier": uploaded})
-
-    assert response.status_code == 200
-    classifier_card = response.json()["models"][1]
-    assert classifier_card["source"] == "request"
-    assert (
-        classifier_card["weights"]
-        == f"hf:org/rodent-models/model.onnx@{uploaded['hf_revision']}"
-    )
-
-
 def _without(values: dict, key: str) -> dict:
     """A copy of a config mapping without one key."""
     return {k: v for k, v in values.items() if k != key}
@@ -423,12 +398,16 @@ def _without(values: dict, key: str) -> dict:
     ("role", "make_config", "named_in_detail"),
     [
         ("detector", lambda det, cls: det | {"type": "ResNet"}, "ResNet"),
-        ("detector", lambda det, cls: _without(det, "bundle_path"), "bundle_path"),
+        ("detector", lambda det, cls: _without(det, "rows"), "rows"),
         ("detector", lambda det, cls: det | {"batch_size": 4}, "batch_size"),
         ("detector", lambda det, cls: det | {"conf_limit": 2.0}, "conf_limit"),
         (
             "detector",
-            lambda det, cls: det | {"bundle_path": "/nonexistent/detector"},
+            lambda det, cls: {
+                "type": "OnnxDetector",
+                "bundle_path": "/nonexistent/detector",
+                "conf_limit": 0.5,
+            },
             "/nonexistent/detector",
         ),
         ("detector", lambda det, cls: cls, "detector"),
@@ -489,7 +468,7 @@ def test_post_session_with_detector_that_renames_animal_is_rejected(
 
 
 def test_post_session_with_gapped_classifier_taxonomy_is_rejected(
-    client, service_configs, tmp_path, onnx_bundles, tiny_service
+    client, service_configs, tiny_service
 ) -> None:
     """A classifier taxonomy with a gap (class_name and genus, nothing between) gives 422; the
     running session stays."""
@@ -500,47 +479,13 @@ def test_post_session_with_gapped_classifier_taxonomy_is_rejected(
         {"class_name": "Mammalia", "genus": "Mus"},
         tiny_service.COLOUR_TAXA[2],
     ]
-    bundle = onnx_bundles.write_colour_classifier(
-        tmp_path / "gapped", info=tiny_service.CLASSIFIER_INFO, classes=gapped
-    )
-    uploaded = read_config(classifier_config) | {"bundle_path": str(bundle)}
+    uploaded = read_config(classifier_config) | {"classes": gapped}
 
     response = client.post("/api/v1/session", json={"classifier": uploaded})
 
     assert response.status_code == 422
     assert "class index 1 has a gap" in response.json()["detail"]
     assert client.get("/api/v1/session").json() == old
-
-
-def test_invalid_onnx_reload_keeps_the_running_session(
-    detector_bundle: Path, classifier_bundle: Path, onnx_bundles
-) -> None:
-    """A graph/manifest mismatch is a 422 and the live session still serves its original cards."""
-    # a session needs a detector that outputs `animal`
-    detector = onnx_bundles.deployment(detector_bundle, "detector") | {
-        "label_map": {"rodent": "animal", "person": "human"}
-    }
-    classifier = onnx_bundles.deployment(classifier_bundle, "classifier")
-    app = create_app(Settings(_env_file=None))
-    app.state.session = build_session(
-        ConfigSource.from_request(detector),
-        ConfigSource.from_request(classifier),
-        ModelRegistry.lookup,
-    )
-    client = TestClient(app)
-    before = client.get("/api/v1/session")
-    assert before.status_code == 200
-
-    onnx_bundles.edit_manifest(classifier_bundle, opsets={"ai.onnx": 17})
-    failure = client.post(
-        "/api/v1/session", json={"detector": detector, "classifier": classifier}
-    )
-
-    assert failure.status_code == 422
-    assert "opset" in failure.json()["detail"].lower()
-    after = client.get("/api/v1/session")
-    assert after.status_code == 200
-    assert after.json() == before.json()
 
 
 def test_post_session_with_unknown_role_is_rejected(client, service_configs) -> None:
@@ -575,12 +520,11 @@ def test_post_session_with_unset_env_for_an_omitted_role_is_rejected(
 
 
 def test_post_session_with_failing_hub_download_is_rejected(
-    client, service_configs, offline_hub
+    client, offline_hub
 ) -> None:
     """A bundle that cannot be downloaded gives 502; the running session stays."""
-    _, classifier_config = service_configs
     old = client.get("/api/v1/session").json()
-    uploaded = _hub_classifier_values(classifier_config)
+    uploaded = _hub_classifier_values()
 
     response = client.post("/api/v1/session", json={"classifier": uploaded})
 
@@ -588,6 +532,34 @@ def test_post_session_with_failing_hub_download_is_rejected(
     detail = response.json()["detail"]
     assert uploaded["hf_repo"] in detail
     assert uploaded["hf_revision"] in detail
+    assert client.get("/api/v1/session").json() == old
+
+
+def test_post_session_with_failing_speciesnet_download_is_rejected(
+    client, monkeypatch
+) -> None:
+    """A download failing inside the SpeciesNet SDK gives 502; the running session stays."""
+    old = client.get("/api/v1/session").json()
+
+    def failing_sdk(model_name, **kwargs):
+        raise requests.ConnectionError("network unreachable")
+
+    monkeypatch.setattr(
+        "ml_pipeline.backends.speciesnet.SpeciesNetDetector", failing_sdk
+    )
+    model_path = "kaggle:google/speciesnet/pyTorch/v4.0.3b/1"
+    uploaded = {
+        "type": "SpeciesnetDetector",
+        "info": TinyService.DETECTOR_INFO,
+        "preprocessing": {},
+        "conf_limit": 0.1,
+        "model_path": model_path,
+    }
+
+    response = client.post("/api/v1/session", json={"detector": uploaded})
+
+    assert response.status_code == 502
+    assert model_path in response.json()["detail"]
     assert client.get("/api/v1/session").json() == old
 
 
@@ -622,24 +594,6 @@ def test_analyze_without_env_setting_is_unavailable(
     assert "CLASSIFIER_CONFIG" in response.json()["detail"]
 
 
-def test_lazy_session_with_failing_hub_download_is_unavailable_until_it_works(
-    client, service_configs, tmp_path, offline_hub
-) -> None:
-    """An env config whose Hub download fails makes the lazy build answer 503; once the
-    download works, the next request builds the session."""
-    _, classifier_config = service_configs
-    values = _hub_classifier_values(classifier_config)
-    hub_config = tmp_path / "hub_classifier.yaml"
-    hub_config.write_text(yaml.safe_dump(values))
-    client.app.state.settings.CLASSIFIER_CONFIG = hub_config
-    response = client.get("/api/v1/session")
-    assert response.status_code == 503
-    assert "org/rodent-models" in response.json()["detail"]
-
-    _install_pinned_bundle(offline_hub, classifier_config)
-    assert client.get("/api/v1/session").status_code == 200
-
-
 def test_config_file_that_is_not_utf8_is_unavailable_or_rejected(
     client, service_configs, tmp_path
 ):
@@ -649,7 +603,7 @@ def test_config_file_that_is_not_utf8_is_unavailable_or_rejected(
     latin1_config = tmp_path / "detector_latin1.yaml"
     latin1_config.write_bytes(
         detector_config.read_text()
-        .replace("OnnxDetector", "ÓnnxDetector")
+        .replace("TinyDetector", "TínyDetector")
         .encode("latin-1")
     )
     client.app.state.settings.DETECTOR_CONFIG = latin1_config
@@ -668,6 +622,146 @@ def test_lazy_session_with_missing_config_file_is_unavailable(client, tmp_path) 
     response = client.get("/api/v1/session")
     assert response.status_code == 503
     assert response.json()["detail"]
+
+
+def test_session_whose_model_fails_to_build_is_unavailable(client, monkeypatch) -> None:
+    """Readable configs whose model cannot be built (here the weights download fails) make the
+    lazy build answer 503 with the reason."""
+
+    def fail_to_build(cls, config):
+        raise OSError("weights download failed")
+
+    monkeypatch.setattr(TinyDetector, "from_config", classmethod(fail_to_build))
+
+    response = client.get("/api/v1/session")
+
+    assert response.status_code == 503
+    assert "OSError: weights download failed" in response.json()["detail"]
+
+
+def _install_pinned_weights(cache: Path, values: dict, weights: Path) -> None:
+    """Populate the isolated cache with the weights file a Hub config selects."""
+    repo = values["hf_repo"].replace("/", "--")
+    snapshot = cache / f"models--{repo}" / "snapshots" / values["hf_revision"]
+    snapshot.mkdir(parents=True)
+    shutil.copy(weights, snapshot / values["hf_filename"])
+
+
+def test_lazy_session_with_failing_hub_download_is_unavailable_until_it_works(
+    client, yolo_weights, taxonomy, tmp_path, offline_hub
+) -> None:
+    """An env config whose Hub download fails makes the lazy build answer 503 for the session
+    and for analysis; once the download works, the next request builds the session."""
+    weights = yolo_weights("yolo26n-cls.pt")
+    values = {
+        "type": "YoloClassifier",
+        "info": {"name": "hub-classifier"},
+        "hf_repo": "org/rodent-models",
+        "hf_filename": weights.name,
+        "hf_revision": "a" * 40,
+        "preprocessing": {},
+        "conf_limit": 0.05,
+        "classes": taxonomy.placeholder_taxa(1000),  # one entry per ImageNet class
+    }
+    hub_config = tmp_path / "hub_classifier.yaml"
+    hub_config.write_text(yaml.safe_dump(values))
+    client.app.state.settings.CLASSIFIER_CONFIG = hub_config
+
+    for response in (
+        client.get("/api/v1/session"),
+        client.post("/api/v1/analyze", json={"image_paths": ["a.png"]}),
+    ):
+        assert response.status_code == 503
+        assert "org/rodent-models" in response.json()["detail"]
+
+    _install_pinned_weights(offline_hub, values, weights)
+    response = client.get("/api/v1/session")
+    assert response.status_code == 200
+    assert response.json()["models"][1]["weights"] == (
+        f"hf:org/rodent-models/{weights.name}@{values['hf_revision']}"
+    )
+
+
+# ------------------------------------------------------------------------ ONNX sessions
+
+
+def test_lazy_session_from_env_configs_runs_local_onnx_bundles(
+    onnx_env_configs, detector_bundle, classifier_bundle
+) -> None:
+    """Env configs selecting local bundles build a session whose cards name each bundle's graph
+    and show its model card."""
+    response = _fresh_client(*onnx_env_configs).get("/api/v1/session")
+
+    assert response.status_code == 200
+    detector_card, classifier_card = response.json()["models"]
+    assert detector_card["type"] == "OnnxDetector"
+    assert detector_card["labels"] == ["animal", "person"]
+    assert classifier_card["type"] == "OnnxClassifier"
+    assert classifier_card["num_classes"] == 2
+    for card, bundle in [
+        (detector_card, detector_bundle),
+        (classifier_card, classifier_bundle),
+    ]:
+        assert card["weights"] == str(bundle / "export.onnx")
+        assert card["card"] == (bundle / "README.md").read_text(encoding="utf-8")
+
+
+def test_lazy_session_from_env_config_loads_the_pinned_hub_bundle(
+    onnx_env_configs, classifier_bundle, offline_hub
+) -> None:
+    """The model card of a Hub deployment names the graph in its pinned bundle."""
+    detector_config, classifier_config = onnx_env_configs
+    values = _hub_classifier_values()
+    classifier_config.write_text(yaml.safe_dump(values), encoding="utf-8")
+    _install_pinned_bundle(offline_hub, classifier_bundle)
+
+    response = _fresh_client(detector_config, classifier_config).get("/api/v1/session")
+
+    assert response.status_code == 200
+    classifier_card = response.json()["models"][1]
+    assert classifier_card["source"] == str(classifier_config)
+    assert classifier_card["weights"] == (
+        f"hf:org/rodent-models/export.onnx@{values['hf_revision']}"
+    )
+
+
+def test_post_session_with_hub_config_loads_the_pinned_bundle(
+    onnx_env_configs, classifier_bundle, offline_hub
+) -> None:
+    """The deployed model card names the graph in its pinned Hub bundle."""
+    uploaded = _hub_classifier_values()
+    _install_pinned_bundle(offline_hub, classifier_bundle)
+    client = _fresh_client(*onnx_env_configs)
+
+    response = client.post("/api/v1/session", json={"classifier": uploaded})
+
+    assert response.status_code == 200
+    classifier_card = response.json()["models"][1]
+    assert classifier_card["source"] == "request"
+    assert classifier_card["weights"] == (
+        f"hf:org/rodent-models/export.onnx@{uploaded['hf_revision']}"
+    )
+
+
+def test_invalid_onnx_reload_keeps_the_running_session(
+    onnx_env_configs, classifier_bundle, onnx_bundles
+) -> None:
+    """A graph/manifest mismatch is a 422 and the live session still serves its original cards."""
+    client = _fresh_client(*onnx_env_configs)
+    before = client.get("/api/v1/session")
+    assert before.status_code == 200
+    detector, classifier = (read_config(path) for path in onnx_env_configs)
+
+    onnx_bundles.edit_manifest(classifier_bundle, opsets={"ai.onnx": 17})
+    failure = client.post(
+        "/api/v1/session", json={"detector": detector, "classifier": classifier}
+    )
+
+    assert failure.status_code == 422
+    assert "opset" in failure.json()["detail"].lower()
+    after = client.get("/api/v1/session")
+    assert after.status_code == 200
+    assert after.json() == before.json()
 
 
 # ------------------------------------------------------------------- SpeciesNet (opt-in)

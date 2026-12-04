@@ -1,5 +1,6 @@
 """Writers and editors of small ONNX bundles."""
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,8 @@ class OnnxBundles:
         output_shape: list[int | None],
         preprocessing: list[dict[str, Any]] | None = None,
         model_file: str = "model.onnx",
+        input_shape: list[int | None] | None = None,
+        box_coordinates: str = "relative",
     ) -> Path:
         """Create a test bundle with one real RGB input and one float32 output.
 
@@ -37,12 +40,21 @@ class OnnxBundles:
             output_shape: Output tensor shape, with a null entry for each dynamic dimension.
             preprocessing: Optional replacement for the default RGB-to-tensor recipe.
             model_file: File name of the graph, as named by the manifest.
+            input_shape: Optional replacement for the input shape [1, 3, 2, 2], with a null
+                entry for each dynamic dimension. Needs a matching `preprocessing`.
+            box_coordinates: Units of a detector's box corners; classifier manifests do not
+                declare them.
 
         Returns:
             Directory containing the generated bundle.
         """
         directory.mkdir()
-        input_shape = [1, 3, 2, 2]
+        if input_shape is None:
+            input_shape = [1, 3, 2, 2]
+        graph_input_shape = [
+            f"input_dynamic_{axis}" if size is None else size
+            for axis, size in enumerate(input_shape)
+        ]
         graph_shape = [
             f"dynamic_{axis}" if size is None else size
             for axis, size in enumerate(output_shape)
@@ -50,7 +62,11 @@ class OnnxBundles:
         graph = helper.make_graph(
             nodes,
             role,
-            [helper.make_tensor_value_info("images", TensorProto.FLOAT, input_shape)],
+            [
+                helper.make_tensor_value_info(
+                    "images", TensorProto.FLOAT, graph_input_shape
+                )
+            ],
             [helper.make_tensor_value_info("output0", TensorProto.FLOAT, graph_shape)],
             initializers,
         )
@@ -70,6 +86,14 @@ class OnnxBundles:
                     "kwargs": {"interpolation": "nearest", "antialias": False},
                 },
             ]
+        output = {
+            "name": "output0",
+            "dtype": "float32",
+            "shape": output_shape,
+            "score_semantics": "probabilities",
+        }
+        if role == "detector":
+            output["box_coordinates"] = box_coordinates
         manifest = {
             "schema_version": 1,
             "role": role,
@@ -77,12 +101,7 @@ class OnnxBundles:
             "model_file": model_file,
             "opsets": {"ai.onnx": 18},
             "input": {"name": "images", "dtype": "float32", "shape": input_shape},
-            "output": {
-                "name": "output0",
-                "dtype": "float32",
-                "shape": output_shape,
-                "score_semantics": "probabilities",
-            },
+            "output": output,
             "classes": classes,
             "preprocessing": preprocessing,
         }
@@ -166,6 +185,21 @@ class OnnxBundles:
             "bundle_path": str(bundle),
             "conf_limit": conf_limit,
         }
+
+    @staticmethod
+    def edit_graph(bundle: Path, edit: Callable[[onnx.ModelProto], object]) -> None:
+        """Change a fixture's graph in place, also into one the ONNX checker would reject.
+
+        Args:
+            bundle: Bundle directory.
+            edit: Changes the loaded model.
+        """
+        manifest = yaml.safe_load((bundle / "config.yaml").read_text(encoding="utf-8"))
+        path = bundle / manifest["model_file"]
+        model = onnx.load(path)
+        edit(model)
+        # saving does not check the model
+        onnx.save_model(model, path)
 
     @staticmethod
     def edit_manifest(bundle: Path, **updates) -> None:

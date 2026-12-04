@@ -8,11 +8,15 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+import yaml
 from hypothesis import strategies as st
 from onnx import TensorProto, helper
 from PIL import Image, ImageOps
 from pydantic import ValidationError
 
+from ml_pipeline.core.classifier import Classifier
+from ml_pipeline.core.detector import Detector
+from ml_pipeline.core.model_type import ModelType
 from ml_pipeline.core.types import ModelInfo, ModelMeta
 from ml_pipeline.registry import ModelRegistry
 from ml_pipeline.session.session import ConfigSource, Session
@@ -196,18 +200,46 @@ def detector_bundle(onnx_bundles, tmp_path: Path) -> Path:
     )
 
 
+@pytest.fixture
+def onnx_env_configs(
+    onnx_bundles, detector_bundle, classifier_bundle, tmp_path
+) -> tuple[Path, Path]:
+    """Detector and classifier config files selecting local ONNX bundles."""
+    # a session needs a detector that outputs `animal`
+    detector = onnx_bundles.deployment(detector_bundle, "detector") | {
+        "label_map": {"rodent": "animal"}
+    }
+    classifier = onnx_bundles.deployment(classifier_bundle, "classifier")
+    paths = (tmp_path / "onnx_detector.yaml", tmp_path / "onnx_classifier.yaml")
+    for path, values in zip(paths, [detector, classifier]):
+        path.write_text(yaml.safe_dump(values), encoding="utf-8")
+    return paths
+
+
 # ------------------------------------------------------------------------ service models
 
 
 @pytest.fixture(scope="session")
-def tiny_service(onnx_bundles) -> TinyService:
+def tiny_service() -> TinyService:
     """The tiny service models and their facts. Session scoped, so `@given` tests may use it."""
-    return TinyService(onnx_bundles)
+    return TinyService()
 
 
-@pytest.fixture(scope="session")
-def service_configs(tiny_service, tmp_path_factory) -> tuple[Path, Path]:
-    """Detector and classifier configs of the tiny service models (see `TinyService`)."""
+@pytest.fixture
+def tiny_registry(monkeypatch) -> None:
+    """Make the tiny test backend (`tests.support.tiny_models`) known to `ModelRegistry`."""
+    tiny_types = {
+        name: ModelType("tests.support.tiny_models", name, role)
+        for name, role in [("TinyDetector", Detector), ("TinyClassifier", Classifier)]
+    }
+    # a patched copy: the production table itself is never changed
+    monkeypatch.setattr(ModelRegistry, "TYPES", {**ModelRegistry.TYPES, **tiny_types})
+
+
+@pytest.fixture
+def service_configs(tiny_registry, tiny_service, tmp_path_factory) -> tuple[Path, Path]:
+    """Detector and classifier configs of the tiny service models (see `TinyService`), whose
+    types are registered while the test runs."""
     return tiny_service.write_configs(tmp_path_factory.mktemp("service_models"))
 
 

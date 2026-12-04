@@ -4,7 +4,6 @@ from pathlib import Path
 from typing import ClassVar
 
 from tests.support.model_kit import ModelKit
-from tests.support.onnx_bundles import OnnxBundles
 
 
 class TinyService:
@@ -14,7 +13,7 @@ class TinyService:
     and a `human` box over the right half. The classifier classifies by dominant colour. On
     the two-colour test image (left half red, right half blue) a correct crop of the animal
     box therefore classifies as the red taxon only, while the whole image would split
-    between red and blue.
+    between red and blue. The models are those of `tests.support.tiny_models`.
     """
 
     DETECTOR_INFO: ClassVar = {
@@ -42,15 +41,11 @@ class TinyService:
     ]
     RED_TAXON = COLOUR_TAXA[0]
 
-    def __init__(self, bundles: OnnxBundles) -> None:
-        """Write the service bundles with `bundles`."""
-        self._bundles = bundles
-
     def write_configs(self, directory: Path) -> tuple[Path, Path]:
-        """Build tiny ONNX detector and classifier bundles and their deployment configs.
+        """Write the configs of the tiny detector and classifier.
 
         Args:
-            directory: Where the bundles and deployment configs are written.
+            directory: Where the configs are written.
 
         Returns:
             The detector config path and the classifier config path.
@@ -58,34 +53,30 @@ class TinyService:
         detector = self.write_detector_config(
             directory / "detector", self.DETECTOR_ROWS
         )
-        classifier = self._bundles.write_colour_classifier(
-            directory / "classifier",
-            info=self.CLASSIFIER_INFO,
-            classes=self.COLOUR_TAXA,
-        )
+        classifier = {
+            "type": "TinyClassifier",
+            "info": self.CLASSIFIER_INFO,
+            "classes": self.COLOUR_TAXA,
+            "conf_limit": 0.05,
+        }
         return detector, ModelKit.write_config(
-            directory / "classifier.yaml",
-            self._bundles.deployment(classifier, "classifier", 0.05),
+            directory / "classifier.yaml", classifier
         )
 
     def write_detector_config(self, path: Path, rows: list[list[float]]) -> Path:
-        """Write a detector bundle emitting the decoded rows, and its deployment config.
+        """Write the config of a tiny detector finding the rows' boxes.
 
         Args:
-            path: Bundle directory; the config is written next to it as `<path>.yaml`.
-            rows: Rows the graph returns for every image.
+            path: The config is written to `<path>.yaml`.
+            rows: Boxes the detector finds in every image, see `TinyDetectorConfig`.
 
         Returns:
-            The deployment config path.
+            The config path.
         """
-        bundle = self._bundles.write_constant_bundle(
-            path,
-            role="detector",
-            info=self.DETECTOR_INFO,
-            classes=self.DETECTOR_LABELS,
-            output=[rows],
-        )
-        return ModelKit.write_config(
-            path.with_suffix(".yaml"),
-            self._bundles.deployment(bundle, "detector", 0.5),
-        )
+        detector = {
+            "type": "TinyDetector",
+            "info": self.DETECTOR_INFO,
+            "rows": rows,
+            "conf_limit": 0.5,
+        }
+        return ModelKit.write_config(path.with_suffix(".yaml"), detector)
