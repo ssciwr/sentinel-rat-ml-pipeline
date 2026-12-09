@@ -1,5 +1,6 @@
 # Validation baseline, classification: SpeciesNet's v4.0.3a crop classifier (always_crop) on the
-# detector's crops. No geofencing, so results can differ from SpeciesNet's full ensemble prediction.
+# detector's crops. No geofencing and no SpeciesNet rollup, only the service's simple rollup when no
+# class passes conf_limit, so results can differ from SpeciesNet's full ensemble prediction.
 # Taxonomy comes from the model's label file.
 # The SpeciesNet SDK downloads the model from Kaggle (and the MegaDetector weights listed in its
 # info.json from GitHub) on first use.
@@ -7,6 +8,6 @@ type: SpeciesnetClassifier
 info:
   name: speciesnet-classifier
   version: v4.0.3a
-  description: SpeciesNet v4.0.3a crop classifier; no geofencing
+  description: SpeciesNet v4.0.3a crop classifier; no geofencing or SpeciesNet rollup, simple rollup if no class passes
 model_path: kaggle:google/speciesnet/pyTorch/v4.0.3a/1
 conf_limit: 0.05

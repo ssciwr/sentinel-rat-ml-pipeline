@@ -8,6 +8,7 @@ from hypothesis import strategies as st
 from pydantic import ValidationError
 
 from ml_pipeline.core.types import Classification, Taxon, Taxonomy
+from tests.support.taxonomy import TaxonomyKit
 
 BROWN_RAT = {
     "kingdom": "Animalia",
@@ -59,6 +60,41 @@ def test_taxonomy_rejects_empty_and_malformed_lists(entries):
     """A taxonomy is a non-empty list of valid taxa."""
     with pytest.raises(ValidationError):
         Taxonomy.model_validate(entries)
+
+
+@st.composite
+def gapped_taxonomies(draw) -> tuple[list[Taxon], Taxon, int, list[str]]:
+    """Gap-free taxonomy entries, one entry with a gap, the index to insert it at, and the
+    ranks it lacks between its highest and deepest known rank, from the top down."""
+    entries = draw(st.lists(TaxonomyKit.gap_free_taxa(), min_size=1, max_size=4))
+    top = draw(st.integers(0, len(TaxonomyKit.RANKS) - 3))
+    bottom = draw(st.integers(top + 2, len(TaxonomyKit.RANKS) - 1))
+    missing = draw(
+        st.sets(st.sampled_from(TaxonomyKit.RANKS[top + 1 : bottom]), min_size=1)
+    )
+    gapped = Taxon(
+        **{
+            rank: f"gapped {rank}"
+            for rank in TaxonomyKit.RANKS[top : bottom + 1]
+            if rank not in missing
+        }
+    )
+    index = draw(st.integers(0, len(entries)))
+    return entries, gapped, index, sorted(missing, key=TaxonomyKit.RANKS.index)
+
+
+@settings(deadline=None, max_examples=100)
+@given(case=gapped_taxonomies())
+def test_only_taxonomies_with_a_gap_are_rejected(case):
+    """Gap-free entries (including rankless ones and ones lacking top or bottom ranks) are
+    accepted; adding an entry with a gap is rejected, naming its class index and the missing
+    ranks."""
+    entries, gapped, index, missing = case
+    assert Taxonomy(entries).root == entries
+
+    message = f"class index {index} has a gap: {', '.join(missing)} unknown"
+    with pytest.raises(ValidationError, match=message):
+        Taxonomy(entries[:index] + [gapped] + entries[index:])
 
 
 TAXON_FIELDS = list(BROWN_RAT)

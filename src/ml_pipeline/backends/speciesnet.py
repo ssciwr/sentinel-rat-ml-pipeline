@@ -154,12 +154,13 @@ class SpeciesnetDetector(Detector):
 
 
 class SpeciesnetClassifier(Classifier):
-    """SpeciesNet's classifier component on a crop, without SpeciesNet's geofencing.
+    """SpeciesNet's classifier component on a crop, without SpeciesNet's geofencing and rollup.
 
     Only crop classifiers (`always_crop` models such as v4.0.3a) are accepted: the pipeline
     hands over the crop of one detection, which the SDK resizes to 480x480 itself. The taxonomy
     of each class comes from the model's label file (`uuid;class;order;family;genus;species;common
-    name`); empty label fields become `None`. Inference runs on CPU.
+    name`); empty label fields become `None`. Only the simple rollup of `Classifier` applies.
+    Inference runs on CPU.
 
     Kaggle models are downloaded and cached by the SDK (`kagglehub`); as for the detector, the
     SDK also fetches the MegaDetector weights listed in the model's `info.json` on first use.
@@ -169,8 +170,8 @@ class SpeciesnetClassifier(Classifier):
         sdk: The loaded SDK classifier, on the CPU.
 
     Raises:
-        ValueError: The model is not a crop classifier, a label line is not a taxonomy, or the
-            label lines are not unique.
+        ValueError: The model is not a crop classifier, a label line is not a taxonomy, has a
+            taxonomy gap, or the label lines are not unique.
     """
 
     CROP_MODEL_TYPE = "always_crop"  # the SDK's model type of crop classifiers

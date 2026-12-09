@@ -20,6 +20,8 @@ from ml_pipeline.core.types import ModelInfo, ModelMeta
 from ml_pipeline.registry import ModelRegistry
 from tests.support.images import ImageFiles
 from tests.support.model_kit import ModelKit
+from tests.support.payload_checks import PayloadChecks
+from tests.support.taxonomy import TaxonomyKit
 from tests.support.tiny_service import TinyService
 
 
@@ -42,6 +44,15 @@ def make_meta():
         )
 
     return _make_meta
+
+
+# ---------------------------------------------------------------------------- taxonomies
+
+
+@pytest.fixture(scope="session")
+def taxonomy() -> TaxonomyKit:
+    """Taxonomy strategies and helpers. Session scoped as it is stateless, so `@given` tests may use it."""
+    return TaxonomyKit()
 
 
 # -------------------------------------------------------------------------------- images
@@ -182,3 +193,9 @@ def error_fields() -> Callable[[ValidationError], set]:
         return {part for detail in error.errors() for part in detail["loc"]}
 
     return error_fields
+
+
+@pytest.fixture(scope="session")
+def payload_checks() -> PayloadChecks:
+    """Assertions on predictions. Session scoped as it is stateless, so `@given` tests may use it."""
+    return PayloadChecks()
