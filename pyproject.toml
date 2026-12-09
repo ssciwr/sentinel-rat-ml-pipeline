@@ -19,6 +19,7 @@ dependencies = [
     "pydantic-settings>=2.3.0",
     "torch>=2.15.0",
     "torchvision>=0.29.2",
+    "onnx>=1.19.0",
     "ultralytics>=8.4.215",
     "huggingface_hub>=1.0",
     "pyyaml>=6.0",
@@ -72,6 +73,7 @@ type = "independence"
 modules = [
     "ml_pipeline.backends.yolo",
     "ml_pipeline.backends.speciesnet",
+    "ml_pipeline.backends.onnx",
 ]
 
 # keeps backends lazy: the registry names them only as strings
