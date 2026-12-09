@@ -75,3 +75,47 @@ curl -X POST http://127.0.0.1:8000/api/v1/analyze \
 ```
 
 The service reads each image but currently returns simulated results in the format above. Each image has one `animal` detection classified as black rat (0.87) or brown rat (0.10), with full taxonomy, and one unclassified `person` detection. Detection (`services/detection.py`) and classification (`services/classification.py`) are separate steps, combined per image in `services/analysis.py`.
+
+## For developers
+
+### Class diagrams
+
+#### Model hierarchy
+
+`Detector` and `Classifier` are the abstractions. Their `predict` checks the image, calls one abstract hook (`_raw_boxes` / `_probabilities`) and applies the shared postprocessing (confidence filter, stable sort, label map or taxonomy). They know nothing about weights, loading or preprocessing.
+
+```mermaid
+classDiagram
+    direction TB
+
+    class ModelMeta {
+        <<frozen dataclass>>
+        +ModelInfo info
+        +float conf_limit
+        +str weights
+        +str card
+    }
+    class Detector {
+        <<abstract>>
+        +ModelMeta meta
+        +tuple labels
+        +dict label_map
+        +output_labels list
+        +predict(image) list
+        #_raw_boxes(image)*
+    }
+    class Classifier {
+        <<abstract>>
+        +ModelMeta meta
+        +list classes
+        +predict(image) list
+        #_probabilities(image)*
+    }
+    class Taxonomy {
+        +list root
+    }
+
+    Detector --> ModelMeta
+    Classifier --> ModelMeta
+    Classifier ..> Taxonomy : built from
+```
