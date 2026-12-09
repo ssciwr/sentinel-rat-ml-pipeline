@@ -448,10 +448,13 @@ The code lives in `src/ml_pipeline/`. Dependencies point downwards: the API call
 | `core/classifier.py` | `Classifier`: the classifier abstraction. Its `predict` checks the image, calls the backend's `_probabilities`, sums the outputs naming the same taxon and then returns the taxa at or above the confidence limit or, if none, the rolled-up taxa. |
 | `core/image_check.py` | `require_rgb_image`: the input check shared by both `predict` methods. |
 | `core/model_type.py` | `ModelType`: module, class name and role of a model type; `load` imports the module and returns the class. |
+| `core/transforms.py` | torchvision v2 pipelines from config values: `resolve_transform` (name matching) and `build_pipeline` (argument decoding and construction). |
 | `core/weights.py` | The config keys of models that load weights from a path (`WeightsFileConfig`) and `make_meta`. |
 | `core/rollup.py` | `TaxonomyRollup`: sums class probabilities per higher taxon of a `Taxonomy` when no single class reaches the classifier's `conf_limit`. |
 
 Outside the package, `configs/` holds the baseline model configs, `tests/` the unit, property-based and integration tests, and the [Dockerfile](Dockerfile) builds the container.
+
+**Transform pipelines.** `resolve_transform` accepts public, concrete torchvision v2 transform names, ignoring case and underscores (`to_dtype` is `ToDtype`); private names (leading underscore) and the `Transform` base class are rejected. `build_pipeline` composes `(name, args, kwargs)` steps in application order. Torch dtypes (`float32`) and interpolation modes (`bilinear`) are written as strings, whether passed as `dtype` or `interpolation` positionally or by name. Without steps it returns `v2.Identity()`. Unknown names and rejected arguments raise `ValueError`.
 
 #### Module dependencies
 
@@ -486,6 +489,7 @@ flowchart TD
         image_check["image_check.py"]
         rollup["rollup.py"]
         model_type["model_type.py"]
+        transforms["transforms.py"]
         weights["weights.py"]
     end
 
