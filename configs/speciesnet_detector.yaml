@@ -8,3 +8,4 @@ info:
   description: SpeciesNet v4.0.3b detector component (MegaDetector v5a)
 model_path: kaggle:google/speciesnet/pyTorch/v4.0.3b/1
 conf_limit: 0.1
+preprocessing: {}

@@ -11,19 +11,28 @@ from pathlib import Path
 from typing import get_args
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from ml_pipeline.core.classifier import Classifier
 from ml_pipeline.core.config import ClassifierConfig, DetectorConfig
 from ml_pipeline.core.detector import Detector
 from ml_pipeline.registry import ModelRegistry
+from tests.support.taxonomy import TaxonomyKit
 
-BACKEND_LIBRARIES = ("speciesnet",)
+BACKEND_LIBRARIES = ("ultralytics", "speciesnet")
 INFO = {"name": "tiny-model"}
-DESCRIBED = {"info": INFO, "conf_limit": 0.25}
+DESCRIBED = {"info": INFO, "preprocessing": {}, "conf_limit": 0.25}
+YOLO = DESCRIBED | {"model_path": "model.pt"}
 
 # type name, role, and the other keys of a minimal valid config
 MODEL_TYPES = [
+    ("YoloDetector", Detector, YOLO),
+    (
+        "YoloClassifier",
+        Classifier,
+        YOLO | {"classes": TaxonomyKit.placeholder_taxa(2)},
+    ),
     ("SpeciesnetDetector", Detector, DESCRIBED),
     ("SpeciesnetClassifier", Classifier, DESCRIBED),
 ]
@@ -119,25 +128,81 @@ def test_looking_up_types_imports_no_backend_library(tmp_path):
     _assert_runs_without_importing(script, BACKEND_LIBRARIES, tmp_path)
 
 
+# builds a session from the two config files named on the command line
+BUILD_SESSION_SCRIPT = (
+    "from ml_pipeline.registry import ModelRegistry\n"
+    "from ml_pipeline.session.session import ConfigSource, Session\n"
+    "Session.build(\n"
+    "    ConfigSource.from_file(sys.argv[1]),\n"
+    "    ConfigSource.from_file(sys.argv[2]),\n"
+    "    ModelRegistry.lookup,\n"
+    ")\n"
+)
+
+
+def test_a_yolo_session_imports_no_speciesnet(yolo_weights, tmp_path, taxonomy):
+    """Running YOLO models loads only the YOLO backend."""
+    detector = {
+        "type": "YoloDetector",
+        "info": INFO,
+        "model_path": str(yolo_weights("yolo26n.pt")),
+        "preprocessing": {},
+        "conf_limit": 0.25,
+        # a session needs a detector that outputs `animal`
+        "label_map": {"cat": "animal"},
+    }
+    classifier = {
+        "type": "YoloClassifier",
+        "info": INFO,
+        "model_path": str(yolo_weights("yolo26n-cls.pt")),
+        "preprocessing": {},
+        "conf_limit": 0.05,
+        "classes": taxonomy.placeholder_taxa(1000),  # one entry per ImageNet class
+    }
+    paths = [tmp_path / "detector.yaml", tmp_path / "classifier.yaml"]
+    for path, values in zip(paths, [detector, classifier]):
+        path.write_text(yaml.safe_dump(values), encoding="utf-8")
+
+    _assert_runs_without_importing(
+        BUILD_SESSION_SCRIPT, ("speciesnet",), tmp_path, *paths
+    )
+
+
+def test_loading_the_speciesnet_classes_imports_no_ultralytics(
+    tmp_path,
+):
+    """The SpeciesNet backend loads only its SDK (no weights are loaded here)."""
+    script = (
+        "from ml_pipeline.registry import ModelRegistry\n"
+        'for name in ["SpeciesnetDetector", "SpeciesnetClassifier"]:\n'
+        '    ModelRegistry.lookup({"type": name}).load()\n'
+    )
+    _assert_runs_without_importing(script, ("ultralytics",), tmp_path)
+
+
 def test_swapped_configs_are_rejected_without_importing_any_backend_library(tmp_path):
     """The role is known from the type alone, so a swapped session fails before any backend
     is loaded."""
-    paths = [tmp_path / "classifier.yaml", tmp_path / "detector.yaml"]
-    for path, name in zip(paths, ["SpeciesnetClassifier", "SpeciesnetDetector"]):
-        path.write_text(f"type: {name}\n", encoding="utf-8")
+    paths = []
+    for backend in ["Yolo", "Speciesnet"]:
+        for role in ["Classifier", "Detector"]:
+            paths.append(tmp_path / f"{backend}{role}.yaml")
+            paths[-1].write_text(f"type: {backend}{role}\n", encoding="utf-8")
     script = (
+        "from pathlib import Path\n"
         "from ml_pipeline.registry import ModelRegistry\n"
         "from ml_pipeline.session.session import ConfigSource, Session\n"
-        "try:\n"
-        "    Session.build(\n"
-        "        ConfigSource.from_file(sys.argv[1]),\n"
-        "        ConfigSource.from_file(sys.argv[2]),\n"
-        "        ModelRegistry.lookup,\n"
-        "    )\n"
-        "except TypeError as error:\n"
-        '    assert "SpeciesnetClassifier" in str(error), error\n'
-        "else:\n"
-        '    raise AssertionError("swapped configs were accepted")\n'
+        "for classifier, detector in zip(sys.argv[1::2], sys.argv[2::2]):\n"
+        "    try:\n"
+        "        Session.build(\n"
+        "            ConfigSource.from_file(classifier),\n"
+        "            ConfigSource.from_file(detector),\n"
+        "            ModelRegistry.lookup,\n"
+        "        )\n"
+        "    except TypeError as error:\n"
+        "        assert Path(classifier).stem in str(error), error\n"
+        "    else:\n"
+        '        raise AssertionError("swapped configs were accepted")\n'
     )
     _assert_runs_without_importing(script, BACKEND_LIBRARIES, tmp_path, *paths)
 
@@ -148,7 +213,9 @@ def test_swapped_configs_are_rejected_without_importing_any_backend_library(tmp_
 @pytest.mark.parametrize(
     ("model_type", "base"),
     [
+        ("YoloDetector", DetectorConfig),
         ("SpeciesnetDetector", DetectorConfig),
+        ("YoloClassifier", ClassifierConfig),
         ("SpeciesnetClassifier", ClassifierConfig),
     ],
 )
@@ -165,9 +232,18 @@ def test_config_validation_returns_a_config_of_the_models_role(
 @pytest.mark.parametrize(
     ("model_type", "key"),
     [
+        ("YoloDetector", "info"),
+        ("YoloDetector", "preprocessing"),
+        ("YoloDetector", "conf_limit"),
+        ("YoloClassifier", "info"),
+        ("YoloClassifier", "preprocessing"),
+        ("YoloClassifier", "conf_limit"),
+        ("YoloClassifier", "classes"),
         ("SpeciesnetDetector", "info"),
+        ("SpeciesnetDetector", "preprocessing"),
         ("SpeciesnetDetector", "conf_limit"),
         ("SpeciesnetClassifier", "info"),
+        ("SpeciesnetClassifier", "preprocessing"),
         ("SpeciesnetClassifier", "conf_limit"),
     ],
 )
@@ -185,12 +261,15 @@ def test_config_validation_missing_required_key_raises(
 @pytest.mark.parametrize(
     ("model_type", "key"),
     [
+        ("YoloDetector", "learning_rate"),
+        ("YoloDetector", "classes"),
+        ("YoloClassifier", "label_map"),
         ("SpeciesnetDetector", "classes"),
         ("SpeciesnetClassifier", "label_map"),
     ],
 )
 def test_config_validation_unknown_key_raises(model_type, key, model_kit, error_fields):
-    """Unknown and other roles' settings are errors that name the key."""
+    """Unknown and other roles' or backends' settings are errors that name the key."""
     config = _minimal_config(model_type) | {key: 1}
     with pytest.raises(ValidationError) as raised:
         model_kit.parse(config)
@@ -200,7 +279,7 @@ def test_config_validation_unknown_key_raises(model_type, key, model_kit, error_
 @pytest.mark.parametrize(
     "extra", [{}, {"label_map": None}], ids=["missing", "bare_yaml_key"]
 )
-@pytest.mark.parametrize("model_type", ["SpeciesnetDetector"])
+@pytest.mark.parametrize("model_type", ["YoloDetector", "SpeciesnetDetector"])
 def test_config_validation_detector_without_label_map_renames_nothing(
     model_type, extra, model_kit
 ):

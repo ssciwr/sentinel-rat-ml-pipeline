@@ -1,10 +1,13 @@
 """Tests for the ML Pipeline HTTP API, run with the tiny service models."""
 
 import os
+import shutil
 from pathlib import Path
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
+from huggingface_hub import constants as hub_constants
 
 import ml_pipeline.main
 from ml_pipeline.config import Settings
@@ -319,6 +322,58 @@ def test_session_whose_model_fails_to_build_is_unavailable(client, monkeypatch) 
 
     assert response.status_code == 503
     assert "OSError: weights download failed" in response.json()["detail"]
+
+
+@pytest.fixture
+def offline_hub(monkeypatch, tmp_path) -> Path:
+    """Run the actual Hub client against an isolated, empty offline cache."""
+    cache = tmp_path / "hub"
+    monkeypatch.setattr(hub_constants, "HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)
+    return cache
+
+
+def _install_pinned_weights(cache: Path, values: dict, weights: Path) -> None:
+    """Populate the isolated cache with the weights file a Hub config selects."""
+    repo = values["hf_repo"].replace("/", "--")
+    snapshot = cache / f"models--{repo}" / "snapshots" / values["hf_revision"]
+    snapshot.mkdir(parents=True)
+    shutil.copy(weights, snapshot / values["hf_filename"])
+
+
+def test_lazy_session_with_failing_hub_download_is_unavailable_until_it_works(
+    client, yolo_weights, taxonomy, tmp_path, offline_hub
+) -> None:
+    """An env config whose Hub download fails makes the lazy build answer 503 for the session
+    and for analysis; once the download works, the next request builds the session."""
+    weights = yolo_weights("yolo26n-cls.pt")
+    values = {
+        "type": "YoloClassifier",
+        "info": {"name": "hub-classifier"},
+        "hf_repo": "org/rodent-models",
+        "hf_filename": weights.name,
+        "hf_revision": "a" * 40,
+        "preprocessing": {},
+        "conf_limit": 0.05,
+        "classes": taxonomy.placeholder_taxa(1000),  # one entry per ImageNet class
+    }
+    hub_config = tmp_path / "hub_classifier.yaml"
+    hub_config.write_text(yaml.safe_dump(values))
+    client.app.state.settings.CLASSIFIER_CONFIG = hub_config
+
+    for response in (
+        client.get("/api/v1/session"),
+        client.post("/api/v1/analyze", json={"image_paths": ["a.png"]}),
+    ):
+        assert response.status_code == 503
+        assert "org/rodent-models" in response.json()["detail"]
+
+    _install_pinned_weights(offline_hub, values, weights)
+    response = client.get("/api/v1/session")
+    assert response.status_code == 200
+    assert response.json()["models"][1]["weights"] == (
+        f"hf:org/rodent-models/{weights.name}@{values['hf_revision']}"
+    )
 
 
 # ------------------------------------------------------------------- SpeciesNet (opt-in)

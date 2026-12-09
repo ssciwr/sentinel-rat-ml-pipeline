@@ -6,7 +6,7 @@ from typing import Any, ClassVar, Literal, Self
 
 import torch
 from PIL import Image
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from speciesnet.classifier import SpeciesNetClassifier
 from speciesnet.detector import SpeciesNetDetector
 from speciesnet.utils import BBox
@@ -15,6 +15,7 @@ from ml_pipeline.core.classifier import Classifier
 from ml_pipeline.core.config import (
     ClassifierConfig,
     DetectorConfig,
+    EmptyIfNone,
     ModelConfig,
 )
 from ml_pipeline.core.detector import Detector
@@ -42,13 +43,50 @@ def _construct_sdk(sdk_class: type, weights: str | Path, **kwargs) -> Any:
         ) from error
 
 
-class SpeciesnetDetectorConfig(WeightsFileConfig, DetectorConfig):
+class _SpeciesnetConfig(WeightsFileConfig):
+    """The keys both SpeciesNet roles share. The SDK preprocesses images itself and loads a model
+    folder, so `preprocessing` must be empty and single-file Hub weights are refused."""
+
+    preprocessing: EmptyIfNone[dict[str, Any]]
+    model_path: str | Path
+
+    @field_validator("preprocessing")
+    @classmethod
+    def _require_empty(cls, preprocessing: dict[str, Any]) -> dict[str, Any]:
+        """The key is required like for YOLO, but must not name transforms."""
+        if preprocessing:
+            raise ValueError(
+                "SpeciesNet preprocesses images itself; its preprocessing node must be empty"
+            )
+        return preprocessing
+
+    @model_validator(mode="after")
+    def _refuse_hub_file(self) -> Self:
+        """The Hub keys are declared only to explain why they cannot be used, which an
+        "unknown key" error would not."""
+        if self.hf_repo is not None:
+            raise ValueError(
+                "hf_repo + hf_filename fetch a single file, but a SpeciesNet model is a folder; "
+                "use model_path with a local model folder, a kaggle: id or an hf: id instead"
+            )
+        elif self.hf_filename is not None or self.hf_revision is not None:
+            raise ValueError(
+                "hf_filename / hf_revision are only valid together with hf_repo"
+            )
+        return self
+
+
+class SpeciesnetDetectorConfig(_SpeciesnetConfig, DetectorConfig):
     """Config of a `SpeciesnetDetector`.
 
     Attributes:
         info: Name, version and description of the model.
+        preprocessing: Must be empty (`{}` or `None`).
         model_path: Local SpeciesNet model folder (with `info.json`), a `kaggle:` id or an
             `hf:` id; the SDK downloads and caches remote models. Defaults to v4.0.3b.
+        hf_repo: Not supported; use an `hf:` id as `model_path` instead.
+        hf_filename: Not supported, like `hf_repo`.
+        hf_revision: Not supported, like `hf_repo`.
     """
 
     DEFAULT_MODEL_PATH: ClassVar[str] = "kaggle:google/speciesnet/pyTorch/v4.0.3b/1"
@@ -68,13 +106,17 @@ class SpeciesnetDetectorConfig(WeightsFileConfig, DetectorConfig):
         return conf_limit
 
 
-class SpeciesnetClassifierConfig(WeightsFileConfig, ClassifierConfig):
+class SpeciesnetClassifierConfig(_SpeciesnetConfig, ClassifierConfig):
     """Config of a `SpeciesnetClassifier`.
 
     Attributes:
         info: Name, version and description of the model.
+        preprocessing: Must be empty (`{}` or `None`).
         model_path: Local SpeciesNet model folder (with `info.json`), a `kaggle:` id or an
             `hf:` id; the SDK downloads and caches remote models. Defaults to v4.0.3a.
+        hf_repo: Not supported; use an `hf:` id as `model_path` instead.
+        hf_filename: Not supported, like `hf_repo`.
+        hf_revision: Not supported, like `hf_repo`.
     """
 
     DEFAULT_MODEL_PATH: ClassVar[str] = "kaggle:google/speciesnet/pyTorch/v4.0.3a/1"

@@ -17,8 +17,14 @@ class ModelRegistry:
 
     # module names as strings: each backend is imported only when one of its models is loaded
     TYPES: ClassVar[Mapping[str, ModelType]] = {
+        "YoloDetector": ModelType(
+            "ml_pipeline.backends.yolo", "YoloDetector", Detector
+        ),
         "SpeciesnetDetector": ModelType(
             "ml_pipeline.backends.speciesnet", "SpeciesnetDetector", Detector
+        ),
+        "YoloClassifier": ModelType(
+            "ml_pipeline.backends.yolo", "YoloClassifier", Classifier
         ),
         "SpeciesnetClassifier": ModelType(
             "ml_pipeline.backends.speciesnet", "SpeciesnetClassifier", Classifier
