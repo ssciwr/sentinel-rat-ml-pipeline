@@ -1,6 +1,7 @@
-"""Tests for the taxonomy schemas (`ml_pipeline.core.types`)."""
+"""Tests for the request/response schemas (`ml_pipeline.session.schemas`)."""
 
 import json
+from datetime import UTC, datetime
 
 import pytest
 from hypothesis import given, settings
@@ -8,6 +9,7 @@ from hypothesis import strategies as st
 from pydantic import ValidationError
 
 from ml_pipeline.core.types import Classification, Taxon, Taxonomy
+from ml_pipeline.session.schemas import ClassifierCard, DetectorCard, SessionInfo
 from tests.support.taxonomy import TaxonomyKit
 
 BROWN_RAT = {
@@ -155,3 +157,89 @@ def test_classification_without_genus_serialises_null():
     )
     assert list(serialised) == [*BROWN_RAT, "confidence"]
     assert serialised["genus"] is None
+
+
+CARD_FIELDS = {
+    "type": "SpeciesnetDetector",
+    "info": {"name": "speciesnet-detector", "version": "v4.0.3b", "description": None},
+    "source": "/etc/ml/detector.yaml",
+    "conf_limit": 0.1,
+    "weights": "kaggle:google/speciesnet/pyTorch/v4.0.3b/1",
+    "card": "# speciesnet-detector\n",
+}
+DETECTOR_CARD = CARD_FIELDS | {
+    "role": "detector",
+    "labels": ["animal", "human", "vehicle"],
+}
+CLASSIFIER_CARD = CARD_FIELDS | {
+    "type": "SpeciesnetClassifier",
+    "role": "classifier",
+    "num_classes": 2498,
+}
+
+
+def test_session_info_json_shape():
+    """A session is described by its creation time and one card per model: the detector card
+    carries the labels, the classifier card the number of classes, and neither the other's field."""
+    info = SessionInfo(
+        created_at=datetime(2026, 11, 18, 12, 0, tzinfo=UTC),
+        models=[DetectorCard(**DETECTOR_CARD), ClassifierCard(**CLASSIFIER_CARD)],
+    )
+
+    serialised = json.loads(info.model_dump_json())
+
+    assert list(serialised) == ["created_at", "models"]
+    assert serialised["created_at"].startswith("2026-11-18T12:00:00")
+    assert serialised["models"] == [DETECTOR_CARD, CLASSIFIER_CARD]
+
+
+def test_session_info_parses_each_card_by_its_role():
+    """Read back from JSON, each card becomes the card type its role names."""
+    info = SessionInfo.model_validate(
+        {
+            "created_at": "2026-11-18T12:00:00Z",
+            "models": [DETECTOR_CARD, CLASSIFIER_CARD],
+        }
+    )
+    assert [type(card) for card in info.models] == [DetectorCard, ClassifierCard]
+
+
+@pytest.mark.parametrize(
+    "card",
+    [
+        CARD_FIELDS | {"role": "segmenter", "labels": ["animal"]},  # no such role
+        CARD_FIELDS | {"role": "detector"},  # a detector card needs its labels
+        CARD_FIELDS
+        | {"role": "classifier"},  # a classifier card needs its number of classes
+        DETECTOR_CARD | {"num_classes": 3},  # a detector card has no number of classes
+        CLASSIFIER_CARD | {"labels": ["animal"]},  # a classifier card has no labels
+        CLASSIFIER_CARD | {"role": "detector"},  # role and fields must match
+    ],
+    ids=[
+        "unknown_role",
+        "detector_without_labels",
+        "classifier_without_count",
+        "detector_with_count",
+        "classifier_with_labels",
+        "detector_role_with_classifier_fields",
+    ],
+)
+def test_invalid_model_cards_are_rejected(card):
+    """A card's role is one of the two pipeline roles, and it carries exactly that role's fields."""
+    with pytest.raises(ValidationError):
+        SessionInfo.model_validate(
+            {"created_at": "2026-11-18T12:00:00Z", "models": [card]}
+        )
+
+
+@pytest.mark.parametrize(
+    ("card_type", "card"),
+    [
+        (DetectorCard, DETECTOR_CARD | {"role": "classifier"}),
+        (ClassifierCard, CLASSIFIER_CARD | {"role": "detector"}),
+    ],
+)
+def test_model_card_role_is_fixed_by_its_type(card_type, card):
+    """A detector card cannot claim the classifier role, nor the reverse."""
+    with pytest.raises(ValidationError):
+        card_type(**card)
