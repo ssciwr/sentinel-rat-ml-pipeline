@@ -82,7 +82,7 @@ The service reads each image but currently returns simulated results in the form
 
 #### Model hierarchy
 
-`Detector` and `Classifier` are the abstractions. Their `predict` checks the image, calls one abstract hook (`_raw_boxes` / `_probabilities`) and applies the shared postprocessing (confidence filter, stable sort, label map or taxonomy). They know nothing about weights, loading or preprocessing.
+`Detector` and `Classifier` are the abstractions. Their `predict` checks the image, calls one abstract hook (`_raw_boxes` / `_probabilities`) and applies the shared postprocessing (confidence filter, stable sort, label map or taxonomy). They know nothing about weights, loading or preprocessing: a backend's keyword-only constructor takes ready objects (an SDK component) and does the checks between them, and its `from_config` classmethod takes the parsed config, loads the artifacts and calls the constructor. A model type is chosen by the `type` key of its config: `ModelRegistry.lookup` names its module, class and role, `load` imports the class, its `Config` validates the mapping (see [Model configs](#model-configs)) and `from_config` builds the model. Code shared by the two roles of a backend is in private module functions of the backend; code shared between backends is in `core`.
 
 ```mermaid
 classDiagram
@@ -119,3 +119,41 @@ classDiagram
     Classifier --> ModelMeta
     Classifier ..> Taxonomy : built from
 ```
+
+#### Model configs
+
+Every backend class has one config class, in its backend's module, on top of the bases in `core/config.py` and `core/weights.py`.
+
+```mermaid
+classDiagram
+    direction TB
+
+    class ModelConfig {
+        +str type
+        +float conf_limit
+    }
+    class DetectorConfig {
+        +dict label_map
+    }
+    class ClassifierConfig
+    class InfoConfig {
+        +str name
+        +str version
+        +str description
+    }
+    class WeightsFileConfig {
+        +InfoConfig info
+        +model_path
+    }
+
+    ModelConfig <|-- DetectorConfig
+    ModelConfig <|-- ClassifierConfig
+    ModelConfig <|-- WeightsFileConfig
+    WeightsFileConfig *-- InfoConfig
+```
+
+### Adding a model type
+
+1. Subclass `Detector` or `Classifier` in a new backend module under `backends/` and implement `_raw_boxes` or `_probabilities`; the base class applies the image check, confidence filtering, sorting and labelling. Give the class a keyword-only constructor that takes ready objects and checks them against each other, a config class (a subclass of `DetectorConfig` or `ClassifierConfig` with `type: Literal["<class name>"]`) as its `Config` attribute, which validates every key so that configuration errors surface before any download, and a `from_config` classmethod that only loads what the parsed config names. A backend imports only `core` and its own modules.
+2. Add a row to the table of `ModelRegistry` (`registry.py`), which is the single place that maps the config key `type` to a class.
+3. Add tests first, following the workflow in [AGENTS.md](AGENTS.md#workflow), and describe the new config keys in this README.
