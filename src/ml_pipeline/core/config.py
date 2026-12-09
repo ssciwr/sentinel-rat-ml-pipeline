@@ -35,7 +35,7 @@ class ModelConfig(BaseModel):
             Classifications may lie up to a relative 1e-6 below it (float tolerance).
     """
 
-    # configs are written by hand: a misspelled key must be an error, not ignored
+    # configs come from files and clients: a misspelled key must be an error, not ignored
     model_config = ConfigDict(extra="forbid")
 
     type: str

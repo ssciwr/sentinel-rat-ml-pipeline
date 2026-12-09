@@ -11,8 +11,10 @@ from huggingface_hub import constants as hub_constants
 
 import ml_pipeline.main
 from ml_pipeline.config import Settings
+from ml_pipeline.core.config import read_config
 from ml_pipeline.main import create_app, main
 from tests.support.tiny_models import TinyDetector
+from tests.support.tiny_service import TinyService
 
 CONFIGS_DIR = Path(__file__).parents[1] / "configs"
 
@@ -186,6 +188,28 @@ def test_analyze_endpoint_rejects_single_path(client) -> None:
     assert response.status_code == 422
 
 
+def test_analyze_uses_the_current_session(
+    client, service_configs, served_images, image_files
+) -> None:
+    """After a new session with a relabelling detector, /analyze runs the new models: the
+    `human` box is now `person`, and the `animal` box is still classified."""
+    detector_config, _ = service_configs
+    image = image_files.write_two_colour_image(served_images / "image.png").name
+    uploaded = read_config(detector_config) | {"label_map": {"human": "person"}}
+
+    assert (
+        client.post("/api/v1/session", json={"detector": uploaded}).status_code == 200
+    )
+    (result,) = client.post("/api/v1/analyze", json={"image_paths": [image]}).json()[
+        "results"
+    ]
+
+    animal, person = result["detections"]
+    assert [animal["detected_class"], person["detected_class"]] == ["animal", "person"]
+    assert animal["classifications"]
+    assert person["classifications"] == []
+
+
 def test_apps_read_only_their_own_watch_folder(
     service_configs, tmp_path, image_files
 ) -> None:
@@ -252,6 +276,264 @@ def test_get_session_builds_it_from_the_env_settings_once(
     assert second.json() == body
 
 
+@pytest.fixture
+def offline_hub(monkeypatch, tmp_path) -> Path:
+    """Run the actual Hub client against an isolated, empty offline cache."""
+    cache = tmp_path / "hub"
+    monkeypatch.setattr(hub_constants, "HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)
+    return cache
+
+
+def _hub_classifier_values() -> dict:
+    """The config of an ONNX classifier bundle at a pinned Hub commit."""
+    return {
+        "type": "OnnxClassifier",
+        "hf_repo": "org/rodent-models",
+        "hf_revision": "a" * 40,
+        "conf_limit": 0.5,
+    }
+
+
+def _install_pinned_bundle(cache: Path, bundle: Path) -> None:
+    """Populate the isolated cache with the bundle at the commit the Hub config selects."""
+    revision = _hub_classifier_values()["hf_revision"]
+    snapshot = cache / "models--org--rodent-models" / "snapshots" / revision
+    shutil.copytree(bundle, snapshot)
+
+
+@pytest.fixture
+def editable_configs(client, service_configs, tmp_path) -> tuple[Path, Path]:
+    """Copies of the tiny-model configs that the env settings point to, so tests can edit them.
+
+    Depends on `client`, so it always runs after `client` has set the env settings it overrides.
+    """
+    copies = tuple(
+        Path(shutil.copy(config, tmp_path / config.name)) for config in service_configs
+    )
+    client.app.state.settings.DETECTOR_CONFIG = copies[0]
+    client.app.state.settings.CLASSIFIER_CONFIG = copies[1]
+    return copies
+
+
+def _renamed_values(config: Path, name: str) -> dict:
+    """The mapping of a config file, with a new model name."""
+    values = read_config(config)
+    return values | {"info": values["info"] | {"name": name}}
+
+
+def _rename_model(config: Path, name: str) -> None:
+    """Change the model name in a config file."""
+    config.write_text(yaml.safe_dump(_renamed_values(config, name)), encoding="utf-8")
+
+
+def test_post_session_without_body_rebuilds_both_from_the_env_config_files(
+    client, editable_configs
+) -> None:
+    """POST without a body re-reads both env config files: edits since the last session show up."""
+    detector_config, classifier_config = editable_configs
+    client.get("/api/v1/session")
+    _rename_model(detector_config, "edited-detector")
+    _rename_model(classifier_config, "edited-classifier")
+
+    response = client.post("/api/v1/session")
+
+    assert response.status_code == 200
+    detector_card, classifier_card = response.json()["models"]
+    assert detector_card["info"]["name"] == "edited-detector"
+    assert classifier_card["info"]["name"] == "edited-classifier"
+    assert client.get("/api/v1/session").json() == response.json()
+
+
+def test_post_session_with_uploaded_config_switches_that_model(
+    client, service_configs, editable_configs
+) -> None:
+    """An uploaded detector config replaces the detector; the omitted classifier is rebuilt from
+    its env config file."""
+    detector_config, _ = service_configs
+    _, env_classifier_config = editable_configs
+    client.get("/api/v1/session")
+    _rename_model(env_classifier_config, "edited-classifier")
+    uploaded = _renamed_values(detector_config, "relabelled-detector")
+    uploaded["label_map"] = {"human": "person"}
+
+    response = client.post("/api/v1/session", json={"detector": uploaded})
+
+    assert response.status_code == 200
+    detector_card, classifier_card = response.json()["models"]
+    assert detector_card["source"] == "request"
+    assert detector_card["info"]["name"] == "relabelled-detector"
+    assert detector_card["labels"] == ["animal", "person"]
+    assert classifier_card["source"] == str(env_classifier_config)
+    assert classifier_card["info"]["name"] == "edited-classifier"
+
+
+def test_post_session_with_both_configs_needs_no_env(service_configs) -> None:
+    """With both configs uploaded, the env settings are not needed, even without a session yet."""
+    client = _fresh_client(None, None)
+    detector_config, classifier_config = service_configs
+
+    response = client.post(
+        "/api/v1/session",
+        json={
+            "detector": read_config(detector_config),
+            "classifier": read_config(classifier_config),
+        },
+    )
+
+    assert response.status_code == 200
+    assert [card["source"] for card in response.json()["models"]] == [
+        "request",
+        "request",
+    ]
+
+
+def _without(values: dict, key: str) -> dict:
+    """A copy of a config mapping without one key."""
+    return {k: v for k, v in values.items() if k != key}
+
+
+@pytest.mark.parametrize(
+    ("role", "make_config", "named_in_detail"),
+    [
+        ("detector", lambda det, cls: det | {"type": "ResNet"}, "ResNet"),
+        ("detector", lambda det, cls: _without(det, "rows"), "rows"),
+        ("detector", lambda det, cls: det | {"batch_size": 4}, "batch_size"),
+        ("detector", lambda det, cls: det | {"conf_limit": 2.0}, "conf_limit"),
+        (
+            "detector",
+            lambda det, cls: {
+                "type": "OnnxDetector",
+                "bundle_path": "/nonexistent/detector",
+                "conf_limit": 0.5,
+            },
+            "/nonexistent/detector",
+        ),
+        ("detector", lambda det, cls: cls, "detector"),
+        ("classifier", lambda det, cls: det, "classifier"),
+        (
+            "detector",
+            lambda det, cls: {
+                "type": "SpeciesnetDetector",
+                "info": TinyService.DETECTOR_INFO,
+                "preprocessing": {},
+                "conf_limit": 0.1,
+                "hf_repo": "org/speciesnet",
+                "hf_filename": "model.pt",
+            },
+            "a SpeciesNet model is a folder",
+        ),
+    ],
+    ids=[
+        "unknown_type",
+        "missing_key",
+        "unknown_key",
+        "invalid_value",
+        "missing_weights",
+        "classifier_as_detector",
+        "detector_as_classifier",
+        "speciesnet_from_hf_repo",
+    ],
+)
+def test_post_session_with_invalid_config_is_rejected_and_keeps_the_old_session(
+    client, service_configs, role, make_config, named_in_detail
+) -> None:
+    """An invalid uploaded config gives 422 with a message naming the problem; the running
+    session stays."""
+    old = client.get("/api/v1/session").json()
+    uploaded = make_config(*(read_config(path) for path in service_configs))
+
+    response = client.post("/api/v1/session", json={role: uploaded})
+
+    assert response.status_code == 422
+    assert named_in_detail in response.json()["detail"]
+    assert client.get("/api/v1/session").json() == old
+
+
+def test_post_session_with_detector_that_renames_animal_is_rejected(
+    client, service_configs
+) -> None:
+    """Only `animal` detections are classified, so a detector without that label gives 422
+    naming it; the running session stays."""
+    detector_config, _ = service_configs
+    old = client.get("/api/v1/session").json()
+    uploaded = read_config(detector_config) | {"label_map": {"animal": "critter"}}
+
+    response = client.post("/api/v1/session", json={"detector": uploaded})
+
+    assert response.status_code == 422
+    assert "animal" in response.json()["detail"]
+    assert client.get("/api/v1/session").json() == old
+
+
+def test_post_session_with_gapped_classifier_taxonomy_is_rejected(
+    client, service_configs, tiny_service
+) -> None:
+    """A classifier taxonomy with a gap (class_name and genus, nothing between) gives 422; the
+    running session stays."""
+    _, classifier_config = service_configs
+    old = client.get("/api/v1/session").json()
+    gapped = [
+        tiny_service.COLOUR_TAXA[0],
+        {"class_name": "Mammalia", "genus": "Mus"},
+        tiny_service.COLOUR_TAXA[2],
+    ]
+    uploaded = read_config(classifier_config) | {"classes": gapped}
+
+    response = client.post("/api/v1/session", json={"classifier": uploaded})
+
+    assert response.status_code == 422
+    assert "class index 1 has a gap" in response.json()["detail"]
+    assert client.get("/api/v1/session").json() == old
+
+
+def test_post_session_with_unknown_role_is_rejected(client, service_configs) -> None:
+    """A misspelled role is a 422, not a silent rebuild from env."""
+    detector_config, _ = service_configs
+    old = client.get("/api/v1/session").json()
+
+    response = client.post(
+        "/api/v1/session", json={"detectr": read_config(detector_config)}
+    )
+
+    assert response.status_code == 422
+    assert client.get("/api/v1/session").json() == old
+
+
+def test_post_session_with_unset_env_for_an_omitted_role_is_rejected(
+    client, service_configs
+) -> None:
+    """A role without an uploaded config needs its env setting; otherwise 422 naming it."""
+    detector_config, _ = service_configs
+    old = client.get("/api/v1/session").json()
+    client.app.state.settings.CLASSIFIER_CONFIG = None
+
+    response = client.post(
+        "/api/v1/session",
+        json={"detector": read_config(detector_config)},
+    )
+
+    assert response.status_code == 422
+    assert "CLASSIFIER_CONFIG" in response.json()["detail"]
+    assert client.get("/api/v1/session").json() == old
+
+
+def test_post_session_with_failing_hub_download_is_rejected(
+    client, offline_hub
+) -> None:
+    """A bundle that cannot be downloaded gives 502; the running session stays."""
+    old = client.get("/api/v1/session").json()
+    uploaded = _hub_classifier_values()
+
+    response = client.post("/api/v1/session", json={"classifier": uploaded})
+
+    assert response.status_code == 502
+    detail = response.json()["detail"]
+    assert uploaded["hf_repo"] in detail
+    assert uploaded["hf_revision"] in detail
+    assert client.get("/api/v1/session").json() == old
+
+
 @pytest.mark.parametrize("variable", ["DETECTOR_CONFIG", "CLASSIFIER_CONFIG"])
 def test_get_session_without_env_setting_is_unavailable_until_set(
     client, variable
@@ -283,9 +565,11 @@ def test_analyze_without_env_setting_is_unavailable(
     assert "CLASSIFIER_CONFIG" in response.json()["detail"]
 
 
-def test_config_file_that_is_not_utf8_is_unavailable(client, service_configs, tmp_path):
+def test_config_file_that_is_not_utf8_is_unavailable_or_rejected(
+    client, service_configs, tmp_path
+):
     """A config file in another encoding (here Latin-1 with an umlaut) cannot be read: the lazy
-    build answers 503."""
+    build answers 503, and POST without a body (re-reading env) answers 422."""
     detector_config, _ = service_configs
     latin1_config = tmp_path / "detector_latin1.yaml"
     latin1_config.write_bytes(
@@ -295,10 +579,12 @@ def test_config_file_that_is_not_utf8_is_unavailable(client, service_configs, tm
     )
     client.app.state.settings.DETECTOR_CONFIG = latin1_config
 
-    response = client.get("/api/v1/session")
+    lazy = client.get("/api/v1/session")
+    rebuilt = client.post("/api/v1/session")
 
-    assert response.status_code == 503
-    assert "UnicodeDecodeError" in response.json()["detail"]
+    assert lazy.status_code == 503
+    assert "UnicodeDecodeError" in lazy.json()["detail"]
+    assert rebuilt.status_code == 422
 
 
 def test_lazy_session_with_missing_config_file_is_unavailable(client, tmp_path) -> None:
@@ -322,15 +608,6 @@ def test_session_whose_model_fails_to_build_is_unavailable(client, monkeypatch) 
 
     assert response.status_code == 503
     assert "OSError: weights download failed" in response.json()["detail"]
-
-
-@pytest.fixture
-def offline_hub(monkeypatch, tmp_path) -> Path:
-    """Run the actual Hub client against an isolated, empty offline cache."""
-    cache = tmp_path / "hub"
-    monkeypatch.setattr(hub_constants, "HF_HUB_CACHE", str(cache))
-    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)
-    return cache
 
 
 def _install_pinned_weights(cache: Path, values: dict, weights: Path) -> None:
@@ -405,25 +682,57 @@ def test_lazy_session_from_env_config_loads_the_pinned_hub_bundle(
 ) -> None:
     """The model card of a Hub deployment names the graph in its pinned bundle."""
     detector_config, classifier_config = onnx_env_configs
-    revision = "a" * 40
-    values = {
-        "type": "OnnxClassifier",
-        "hf_repo": "org/rodent-models",
-        "hf_revision": revision,
-        "conf_limit": 0.5,
-    }
+    values = _hub_classifier_values()
     classifier_config.write_text(yaml.safe_dump(values), encoding="utf-8")
-    shutil.copytree(
-        classifier_bundle,
-        offline_hub / "models--org--rodent-models" / "snapshots" / revision,
-    )
+    _install_pinned_bundle(offline_hub, classifier_bundle)
 
     response = _fresh_client(detector_config, classifier_config).get("/api/v1/session")
 
     assert response.status_code == 200
     classifier_card = response.json()["models"][1]
     assert classifier_card["source"] == str(classifier_config)
-    assert classifier_card["weights"] == f"hf:org/rodent-models/export.onnx@{revision}"
+    assert classifier_card["weights"] == (
+        f"hf:org/rodent-models/export.onnx@{values['hf_revision']}"
+    )
+
+
+def test_post_session_with_hub_config_loads_the_pinned_bundle(
+    onnx_env_configs, classifier_bundle, offline_hub
+) -> None:
+    """The deployed model card names the graph in its pinned Hub bundle."""
+    uploaded = _hub_classifier_values()
+    _install_pinned_bundle(offline_hub, classifier_bundle)
+    client = _fresh_client(*onnx_env_configs)
+
+    response = client.post("/api/v1/session", json={"classifier": uploaded})
+
+    assert response.status_code == 200
+    classifier_card = response.json()["models"][1]
+    assert classifier_card["source"] == "request"
+    assert classifier_card["weights"] == (
+        f"hf:org/rodent-models/export.onnx@{uploaded['hf_revision']}"
+    )
+
+
+def test_invalid_onnx_reload_keeps_the_running_session(
+    onnx_env_configs, classifier_bundle, onnx_bundles
+) -> None:
+    """A graph/manifest mismatch is a 422 and the live session still serves its original cards."""
+    client = _fresh_client(*onnx_env_configs)
+    before = client.get("/api/v1/session")
+    assert before.status_code == 200
+    detector, classifier = (read_config(path) for path in onnx_env_configs)
+
+    onnx_bundles.edit_manifest(classifier_bundle, opsets={"ai.onnx": 17})
+    failure = client.post(
+        "/api/v1/session", json={"detector": detector, "classifier": classifier}
+    )
+
+    assert failure.status_code == 422
+    assert "opset" in failure.json()["detail"].lower()
+    after = client.get("/api/v1/session")
+    assert after.status_code == 200
+    assert after.json() == before.json()
 
 
 # ------------------------------------------------------------------- SpeciesNet (opt-in)

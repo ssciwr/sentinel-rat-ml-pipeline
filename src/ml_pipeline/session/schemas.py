@@ -16,7 +16,7 @@ class ModelCard(BaseModel):
 
     type: str  # model class, e.g. "SpeciesnetDetector"
     info: ModelInfo
-    source: str  # the config file path
+    source: str  # the config file path, or "request" for an uploaded config
     conf_limit: float
     weights: str  # the model_path, or "hf:<repo>/<filename>[@<revision>]"
     card: str  # model card text: the bundle's README.md for ONNX models, else a generated default

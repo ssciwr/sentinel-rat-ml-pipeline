@@ -199,28 +199,22 @@ def test_loading_the_speciesnet_classes_imports_neither_ultralytics_nor_onnxrunt
 def test_swapped_configs_are_rejected_without_importing_any_backend_library(tmp_path):
     """The role is known from the type alone, so a swapped session fails before any backend
     is loaded."""
-    paths = []
-    for backend in ["Yolo", "Speciesnet", "Onnx"]:
-        for role in ["Classifier", "Detector"]:
-            paths.append(tmp_path / f"{backend}{role}.yaml")
-            paths[-1].write_text(f"type: {backend}{role}\n", encoding="utf-8")
     script = (
-        "from pathlib import Path\n"
         "from ml_pipeline.registry import ModelRegistry\n"
         "from ml_pipeline.session.session import ConfigSource, Session\n"
-        "for classifier, detector in zip(sys.argv[1::2], sys.argv[2::2]):\n"
+        'for backend in ["Yolo", "Speciesnet", "Onnx"]:\n'
         "    try:\n"
         "        Session.build(\n"
-        "            ConfigSource.from_file(classifier),\n"
-        "            ConfigSource.from_file(detector),\n"
+        '            ConfigSource.from_request({"type": backend + "Classifier"}),\n'
+        '            ConfigSource.from_request({"type": backend + "Detector"}),\n'
         "            ModelRegistry.lookup,\n"
         "        )\n"
         "    except TypeError as error:\n"
-        "        assert Path(classifier).stem in str(error), error\n"
+        '        assert backend + "Classifier" in str(error), error\n'
         "    else:\n"
         '        raise AssertionError("swapped configs were accepted")\n'
     )
-    _assert_runs_without_importing(script, BACKEND_LIBRARIES, tmp_path, *paths)
+    _assert_runs_without_importing(script, BACKEND_LIBRARIES, tmp_path)
 
 
 # ---------------------------------------------------- config validation (all backends)
