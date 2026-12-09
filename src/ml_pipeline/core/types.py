@@ -77,9 +77,10 @@ class Taxon(BaseModel):
 class Taxonomy(RootModel[Annotated[list[Taxon], Field(min_length=1)]]):
     """The taxonomy of a classifier: one `Taxon` per model output index, in order.
 
-    It is validated where the taxonomy enters the service (a config or a label file), so whoever
-    receives a `Taxonomy` can rely on it: it is not empty, and the known ranks of every entry are
-    contiguous. Ranks above the highest and below the deepest known one may be unknown.
+    It is validated where the taxonomy enters the service (a config, a bundle manifest, a label
+    file), so whoever receives a `Taxonomy` can rely on it: it is not empty, and the known ranks
+    of every entry are contiguous. Ranks above the highest and below the deepest known one may
+    be unknown.
 
     Attributes:
         root: The taxon of each class index.

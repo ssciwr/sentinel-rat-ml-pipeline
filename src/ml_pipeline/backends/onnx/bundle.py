@@ -22,8 +22,8 @@ class _BundleSource:
     def select(
         cls, local: str | Path | None, repo: str | None, revision: str | None
     ) -> Self:
-        """Take the local directory if given, else the Hub revision. The caller gives exactly one
-        complete source."""
+        """Take the local directory if given, else the Hub revision. The deployment config has
+        already checked that exactly one complete source is given."""
         if local is not None:
             return cls(local=Path(local), repo=None, revision=None)
         else:

@@ -3,9 +3,10 @@
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import onnx
 import yaml
-from onnx import TensorProto, helper
+from onnx import TensorProto, helper, numpy_helper
 
 
 class OnnxBundles:
@@ -92,6 +93,79 @@ class OnnxBundles:
             "# Fixture model\n\nIntended for tests only.\n", encoding="utf-8"
         )
         return directory
+
+    def write_constant_bundle(
+        self, directory: Path, *, output: Any, **kwargs: Any
+    ) -> Path:
+        """Write a bundle whose graph returns the same output for every image.
+
+        Args:
+            directory: Target directory.
+            output: Nested values including the leading batch axis.
+            **kwargs: Model metadata and recipe passed to `write_bundle`.
+
+        Returns:
+            Directory containing the generated bundle.
+        """
+        value = np.asarray(output, dtype=np.float32)
+        return self.write_bundle(
+            directory,
+            nodes=[helper.make_node("Identity", ["fixed_output"], ["output0"])],
+            initializers=[numpy_helper.from_array(value, name="fixed_output")],
+            output_shape=list(value.shape),
+            **kwargs,
+        )
+
+    def write_colour_classifier(
+        self, directory: Path, *, info: dict[str, str], classes: list[dict[str, str]]
+    ) -> Path:
+        """Create a classifier whose highest probability corresponds to the dominant RGB channel.
+
+        Args:
+            directory: Target directory.
+            info: Public model metadata.
+            classes: Three taxa assigned to red, green, and blue.
+
+        Returns:
+            Directory containing the generated bundle.
+        """
+        nodes = [
+            helper.make_node(
+                "ReduceMean", ["images", "spatial_axes"], ["mean_rgb"], keepdims=0
+            ),
+            helper.make_node("Mul", ["mean_rgb", "sharpness"], ["logits"]),
+            helper.make_node("Softmax", ["logits"], ["output0"], axis=1),
+        ]
+        return self.write_bundle(
+            directory,
+            role="classifier",
+            info=info,
+            classes=classes,
+            nodes=nodes,
+            initializers=[
+                helper.make_tensor("spatial_axes", TensorProto.INT64, [2], [2, 3]),
+                helper.make_tensor("sharpness", TensorProto.FLOAT, [], [20.0]),
+            ],
+            output_shape=[1, 3],
+        )
+
+    @staticmethod
+    def deployment(bundle: Path, role: str, conf_limit: float = 0.5) -> dict:
+        """Select the ONNX backend and a local bundle directory.
+
+        Args:
+            bundle: Bundle directory.
+            role: Detector or classifier.
+            conf_limit: Confidence limit of the deployment.
+
+        Returns:
+            The deployment config mapping.
+        """
+        return {
+            "type": f"Onnx{role.capitalize()}",
+            "bundle_path": str(bundle),
+            "conf_limit": conf_limit,
+        }
 
     @staticmethod
     def edit_manifest(bundle: Path, **updates) -> None:

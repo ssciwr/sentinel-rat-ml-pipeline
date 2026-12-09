@@ -74,7 +74,7 @@ def _describe_weights(
 
 
 def _default_card(info: ModelInfo, weights: str) -> str:
-    """A simple model card text: name, version, description, weights."""
+    """A simple model card text for models without a bundle README: name, version, description, weights."""
     lines = [f"# {info.name}"]
     if info.version is not None:
         lines.append(f"Version: {info.version}")

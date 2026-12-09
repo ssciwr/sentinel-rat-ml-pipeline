@@ -7,8 +7,8 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 - Python 3.13 or later
 - FastAPI and Uvicorn for the HTTP service
 - Pydantic and pydantic-settings for schemas and settings
-- PyTorch for inference and torchvision v2 for image preprocessing
-- ONNX for the graphs of custom model bundles
+- ONNX Runtime for CPU inference with custom detector and classifier bundles
+- PyTorch for other backends and torchvision v2 for image preprocessing
 - Ultralytics YOLO and SpeciesNet for detection and classification
 - Hugging Face Hub for downloading model weights and PyYAML for model configuration
 - uv for dependency management and Hatchling for packaging
@@ -20,7 +20,7 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 
 - `src/ml_pipeline/` contains the application and service entry point in `main.py`.
 - `src/ml_pipeline/api/` contains the FastAPI routes.
-- `src/ml_pipeline/backends/` contains the detector and classifier implementations (YOLO, SpeciesNet) and the ONNX bundle format (manifest validation and bundle loading), and `src/ml_pipeline/registry.py` the table of model types.
+- `src/ml_pipeline/backends/` contains the detector and classifier implementations (YOLO, SpeciesNet, ONNX), and `src/ml_pipeline/registry.py` the table of model types.
 - `src/ml_pipeline/analysis/` contains the analysis pipeline (detect, crop, classify), image loading and the `/analyze` response schemas.
 - `src/ml_pipeline/session/` contains the session of running models, its config sources and the session response schemas.
 - `src/ml_pipeline/core/` contains shared types (including the validated `Taxonomy`), the detector and classifier abstractions, the model config bases and config file reading, model types, the input image check, torchvision transforms, model weights, errors, Hugging Face Hub download and taxonomy rollup.

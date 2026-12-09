@@ -2,7 +2,8 @@
 config validation they share.
 
 Which libraries get imported is checked in a fresh interpreter, where nothing else has imported
-them: the SDKs are heavy, so a deployment must load only the libraries of the backends it runs.
+them: ONNX Runtime initializes native code on import and the SDKs are heavy, so a deployment
+must load only the libraries of the backends it runs.
 """
 
 import subprocess
@@ -20,10 +21,11 @@ from ml_pipeline.core.detector import Detector
 from ml_pipeline.registry import ModelRegistry
 from tests.support.taxonomy import TaxonomyKit
 
-BACKEND_LIBRARIES = ("ultralytics", "speciesnet")
+BACKEND_LIBRARIES = ("ultralytics", "speciesnet", "onnxruntime")
 INFO = {"name": "tiny-model"}
 DESCRIBED = {"info": INFO, "preprocessing": {}, "conf_limit": 0.25}
 YOLO = DESCRIBED | {"model_path": "model.pt"}
+ONNX = {"bundle_path": "bundle", "conf_limit": 0.25}
 
 # type name, role, and the other keys of a minimal valid config
 MODEL_TYPES = [
@@ -35,6 +37,8 @@ MODEL_TYPES = [
     ),
     ("SpeciesnetDetector", Detector, DESCRIBED),
     ("SpeciesnetClassifier", Classifier, DESCRIBED),
+    ("OnnxDetector", Detector, ONNX),
+    ("OnnxClassifier", Classifier, ONNX),
 ]
 TYPE_NAMES = [name for name, _, _ in MODEL_TYPES]
 
@@ -66,7 +70,7 @@ def test_every_type_looks_up_its_role_and_class(name, role, values):
         {},
         {"type": None},
         {"type": "ResNet"},
-        {"type": "speciesnetclassifier"},
+        {"type": "onnxclassifier"},
         {"type": "ModelBase"},
         {"type": 3},
     ],
@@ -81,9 +85,7 @@ def test_missing_or_unknown_type_raises_listing_the_known_types(config):
     assert repr(config.get("type")) in message
 
 
-@pytest.mark.parametrize(
-    "config", [["type", "SpeciesnetClassifier"], "SpeciesnetClassifier", None]
-)
+@pytest.mark.parametrize("config", [["type", "OnnxClassifier"], "OnnxClassifier", None])
 def test_looking_up_a_non_mapping_raises(config):
     """A config must be a mapping."""
     with pytest.raises(TypeError):
@@ -140,7 +142,21 @@ BUILD_SESSION_SCRIPT = (
 )
 
 
-def test_a_yolo_session_imports_no_speciesnet(yolo_weights, tmp_path, taxonomy):
+def test_an_onnx_session_imports_neither_ultralytics_nor_speciesnet(
+    onnx_env_configs, tmp_path
+):
+    """Running ONNX models loads only the ONNX backend."""
+    _assert_runs_without_importing(
+        BUILD_SESSION_SCRIPT,
+        ("ultralytics", "speciesnet"),
+        tmp_path,
+        *onnx_env_configs,
+    )
+
+
+def test_a_yolo_session_imports_neither_speciesnet_nor_onnxruntime(
+    yolo_weights, tmp_path, taxonomy
+):
     """Running YOLO models loads only the YOLO backend."""
     detector = {
         "type": "YoloDetector",
@@ -164,11 +180,11 @@ def test_a_yolo_session_imports_no_speciesnet(yolo_weights, tmp_path, taxonomy):
         path.write_text(yaml.safe_dump(values), encoding="utf-8")
 
     _assert_runs_without_importing(
-        BUILD_SESSION_SCRIPT, ("speciesnet",), tmp_path, *paths
+        BUILD_SESSION_SCRIPT, ("speciesnet", "onnxruntime"), tmp_path, *paths
     )
 
 
-def test_loading_the_speciesnet_classes_imports_no_ultralytics(
+def test_loading_the_speciesnet_classes_imports_neither_ultralytics_nor_onnxruntime(
     tmp_path,
 ):
     """The SpeciesNet backend loads only its SDK (no weights are loaded here)."""
@@ -177,14 +193,14 @@ def test_loading_the_speciesnet_classes_imports_no_ultralytics(
         'for name in ["SpeciesnetDetector", "SpeciesnetClassifier"]:\n'
         '    ModelRegistry.lookup({"type": name}).load()\n'
     )
-    _assert_runs_without_importing(script, ("ultralytics",), tmp_path)
+    _assert_runs_without_importing(script, ("ultralytics", "onnxruntime"), tmp_path)
 
 
 def test_swapped_configs_are_rejected_without_importing_any_backend_library(tmp_path):
     """The role is known from the type alone, so a swapped session fails before any backend
     is loaded."""
     paths = []
-    for backend in ["Yolo", "Speciesnet"]:
+    for backend in ["Yolo", "Speciesnet", "Onnx"]:
         for role in ["Classifier", "Detector"]:
             paths.append(tmp_path / f"{backend}{role}.yaml")
             paths[-1].write_text(f"type: {backend}{role}\n", encoding="utf-8")
@@ -214,8 +230,10 @@ def test_swapped_configs_are_rejected_without_importing_any_backend_library(tmp_
     ("model_type", "base"),
     [
         ("YoloDetector", DetectorConfig),
+        ("OnnxDetector", DetectorConfig),
         ("SpeciesnetDetector", DetectorConfig),
         ("YoloClassifier", ClassifierConfig),
+        ("OnnxClassifier", ClassifierConfig),
         ("SpeciesnetClassifier", ClassifierConfig),
     ],
 )
@@ -239,6 +257,8 @@ def test_config_validation_returns_a_config_of_the_models_role(
         ("YoloClassifier", "preprocessing"),
         ("YoloClassifier", "conf_limit"),
         ("YoloClassifier", "classes"),
+        ("OnnxDetector", "conf_limit"),
+        ("OnnxClassifier", "conf_limit"),
         ("SpeciesnetDetector", "info"),
         ("SpeciesnetDetector", "preprocessing"),
         ("SpeciesnetDetector", "conf_limit"),
@@ -264,12 +284,17 @@ def test_config_validation_missing_required_key_raises(
         ("YoloDetector", "learning_rate"),
         ("YoloDetector", "classes"),
         ("YoloClassifier", "label_map"),
+        ("OnnxDetector", "info"),
+        ("OnnxDetector", "preprocessing"),
+        ("OnnxClassifier", "batch_size"),
+        ("OnnxClassifier", "apply_softmax"),
+        ("OnnxClassifier", "label_map"),
         ("SpeciesnetDetector", "classes"),
         ("SpeciesnetClassifier", "label_map"),
     ],
 )
 def test_config_validation_unknown_key_raises(model_type, key, model_kit, error_fields):
-    """Unknown and other roles' or backends' settings are errors that name the key."""
+    """Unknown, retired and other backends' settings are errors that name the key."""
     config = _minimal_config(model_type) | {key: 1}
     with pytest.raises(ValidationError) as raised:
         model_kit.parse(config)
@@ -279,7 +304,9 @@ def test_config_validation_unknown_key_raises(model_type, key, model_kit, error_
 @pytest.mark.parametrize(
     "extra", [{}, {"label_map": None}], ids=["missing", "bare_yaml_key"]
 )
-@pytest.mark.parametrize("model_type", ["YoloDetector", "SpeciesnetDetector"])
+@pytest.mark.parametrize(
+    "model_type", ["YoloDetector", "OnnxDetector", "SpeciesnetDetector"]
+)
 def test_config_validation_detector_without_label_map_renames_nothing(
     model_type, extra, model_kit
 ):
@@ -289,7 +316,10 @@ def test_config_validation_detector_without_label_map_renames_nothing(
     assert model_kit.parse(config | extra).label_map == {}
 
 
-@pytest.mark.parametrize("model_type", TYPE_NAMES)
+@pytest.mark.parametrize(
+    "model_type",
+    ["YoloDetector", "YoloClassifier", "SpeciesnetDetector", "SpeciesnetClassifier"],
+)
 def test_config_validation_unknown_info_key_raises(model_type, model_kit, error_fields):
     """A misspelled key inside `info` is an error that names the key."""
     config = _minimal_config(model_type) | {"info": INFO | {"verison": "1"}}
