@@ -1,6 +1,7 @@
 """Model builders and config files for the tests of every backend."""
 
 from pathlib import Path
+from typing import ClassVar
 
 import yaml
 
@@ -12,6 +13,8 @@ from ml_pipeline.registry import ModelRegistry
 
 class ModelKit:
     """Turns config mappings of every backend into models, from memory or from a file."""
+
+    INFO: ClassVar = {"name": "tiny-model", "version": "0", "description": "test model"}
 
     @staticmethod
     def parse(config: dict) -> ModelConfig:

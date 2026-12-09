@@ -3,6 +3,8 @@
 from collections.abc import Mapping
 from typing import Any, ClassVar
 
+from ml_pipeline.core.classifier import Classifier
+from ml_pipeline.core.detector import Detector
 from ml_pipeline.core.model_type import ModelType
 
 
@@ -14,7 +16,14 @@ class ModelRegistry:
     """
 
     # module names as strings: each backend is imported only when one of its models is loaded
-    TYPES: ClassVar[Mapping[str, ModelType]] = {}
+    TYPES: ClassVar[Mapping[str, ModelType]] = {
+        "SpeciesnetDetector": ModelType(
+            "ml_pipeline.backends.speciesnet", "SpeciesnetDetector", Detector
+        ),
+        "SpeciesnetClassifier": ModelType(
+            "ml_pipeline.backends.speciesnet", "SpeciesnetClassifier", Classifier
+        ),
+    }
 
     @classmethod
     def lookup(cls, values: Mapping[str, Any]) -> ModelType:
@@ -37,9 +46,7 @@ class ModelRegistry:
         name = values.get("type")
         # config files can hold anything, also unhashable values, which a dict cannot test
         if not isinstance(name, str) or name not in cls.TYPES:
-            known = ", ".join(cls.TYPES) or "none"
             raise ValueError(
-                "config key `type` must name a registered model type "
-                f"(registered: {known}); got {name!r}"
+                f"config key `type` must be one of {', '.join(cls.TYPES)}; got {name!r}"
             )
         return cls.TYPES[name]

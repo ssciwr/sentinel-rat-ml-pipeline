@@ -1,5 +1,6 @@
 """Tests for the ML Pipeline HTTP API, run with the tiny service models."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,8 @@ import ml_pipeline.main
 from ml_pipeline.config import Settings
 from ml_pipeline.main import create_app, main
 from tests.support.tiny_models import TinyClassifier, TinyDetector
+
+CONFIGS_DIR = Path(__file__).parents[1] / "configs"
 
 
 def _fresh_client(
@@ -294,3 +297,28 @@ def test_analyze_runs_the_models_of_the_configs_in_the_settings(
 
     (result,) = response.json()["results"]
     assert [d["detected_class"] for d in result["detections"]] == ["human"]
+
+
+# ------------------------------------------------------------------- SpeciesNet (opt-in)
+
+
+@pytest.mark.speciesnet_integration
+def test_speciesnet_baseline_classifies_a_rodent() -> None:
+    """The shipped baseline configs (SpeciesNet v4.0.3b detector, v4.0.3a crop classifier)
+    find the rodent and classify it as a rodent. Run with RUN_SPECIESNET_INTEGRATION=1."""
+    if os.environ.get("RUN_SPECIESNET_INTEGRATION") != "1":
+        pytest.skip("Set RUN_SPECIESNET_INTEGRATION=1 to run real SpeciesNet inference")
+    client = _fresh_client(
+        CONFIGS_DIR / "speciesnet_detector.yaml",
+        CONFIGS_DIR / "speciesnet_classifier.yaml",
+        Path(__file__).parent / "data",
+    )
+
+    response = client.post("/api/v1/analyze", json={"image_paths": ["rodent.jpg"]})
+
+    assert response.status_code == 200
+    (result,) = response.json()["results"]
+    animals = [d for d in result["detections"] if d["detected_class"] == "animal"]
+    assert animals
+    orders = {c["order"] for d in animals for c in d["classifications"]}
+    assert "rodentia" in orders

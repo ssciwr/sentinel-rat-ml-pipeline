@@ -8,6 +8,7 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 - FastAPI and Uvicorn for the HTTP service
 - Pydantic and pydantic-settings for schemas and settings
 - PyTorch for inference
+- SpeciesNet for detection and classification
 - PyYAML for model configuration
 - uv for dependency management and Hatchling for packaging
 - pytest, pytest-cov, and Hypothesis for testing, coverage, and property-based testing
@@ -18,9 +19,10 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 
 - `src/ml_pipeline/` contains the application and service entry point in `main.py`.
 - `src/ml_pipeline/api/` contains the FastAPI routes.
-- `src/ml_pipeline/backends/` is the package of the detector and classifier implementations, and `src/ml_pipeline/registry.py` the table of model types. No model backend is registered yet.
+- `src/ml_pipeline/backends/` contains the detector and classifier implementations (SpeciesNet), and `src/ml_pipeline/registry.py` the table of model types.
 - `src/ml_pipeline/analysis/` contains the analysis pipeline (detect, crop, classify), image loading and the `/analyze` response schemas.
 - `src/ml_pipeline/core/` contains shared types (including the validated `Taxonomy`), the detector and classifier abstractions, the model config bases and config file reading, model types, the input image check and model weights.
+- `configs/` contains baseline SpeciesNet detector and classifier YAML configs.
 - `tests/` contains unit, property-based, and integration tests. Shared fixtures live in `tests/conftest.py`; the helper classes and strategies behind them live in `tests/support/`. The test-only fake backend lives in `tests/support/tiny_models.py`.
 - `pyproject.toml` defines project metadata and dependencies.
 - `Dockerfile` builds the container, installing the runtime dependencies declared in `pyproject.toml`.
@@ -29,13 +31,13 @@ A FastAPI microservice that detects animals in camera-trap images and classifies
 
 From the repository root, set up the development environment with `uv sync --extra dev`.
 
-Start the service:
+Start the service with the baseline model configs:
 
 ```bash
+DETECTOR_CONFIG=configs/speciesnet_detector.yaml \
+CLASSIFIER_CONFIG=configs/speciesnet_classifier.yaml \
 uv run python -m ml_pipeline.main
 ```
-
-No model backend is registered yet, so the service starts, but `/analyze` cannot build models.
 
 Check both line and branch coverage:
 
@@ -43,6 +45,8 @@ Check both line and branch coverage:
 - Branch coverage uses `uv run pytest --cov=ml_pipeline --cov-report=term-missing --cov-branch`.
 
 Check the layer contracts with `pre-commit run import-linter --all-files`.
+
+To include real SpeciesNet inference tests, run `RUN_SPECIESNET_INTEGRATION=1 uv run --extra dev pytest`.
 
 ## Restrictions
 

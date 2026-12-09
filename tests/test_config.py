@@ -53,7 +53,7 @@ def test_model_configs_are_read_from_env_vars(clean_env) -> None:
 
 
 def test_empty_env_var_counts_as_unset(clean_env) -> None:
-    """`DETECTOR_CONFIG=` means unset, not the current directory."""
+    """`DETECTOR_CONFIG=` (as in .env.example) means unset, not the current directory."""
     clean_env.setenv("DETECTOR_CONFIG", "")
     clean_env.setenv("CLASSIFIER_CONFIG", "")
 

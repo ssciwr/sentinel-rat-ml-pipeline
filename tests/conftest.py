@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from hypothesis import strategies as st
+from PIL import Image, ImageOps
 from pydantic import ValidationError
 
 from ml_pipeline.core.classifier import Classifier
@@ -50,6 +51,36 @@ def make_meta():
 def image_files() -> ImageFiles:
     """Writers of test image files. Session scoped as it is stateless, so `@given` tests may use it."""
     return ImageFiles()
+
+
+@pytest.fixture(scope="session")
+def colour_images() -> list[Image.Image]:
+    """Six 32x32 RGB images of distinct uniform colours, so model outputs differ per image."""
+    colours = [
+        (255, 0, 0),
+        (0, 255, 0),
+        (0, 0, 255),
+        (255, 255, 0),
+        (0, 255, 255),
+        (40, 40, 40),
+    ]
+    return [Image.new("RGB", (32, 32), colour) for colour in colours]
+
+
+@pytest.fixture(scope="session")
+def open_rgb() -> Callable[[Path], Image.Image]:
+    """The opener of image files for the model tests."""
+
+    def open_rgb(path: Path) -> Image.Image:
+        """Open an image file as an EXIF-transposed RGB image (the service's job in production).
+
+        Same steps as `ml_pipeline.analysis.images.load_image`, kept here on purpose so the model
+        tests do not depend on the service layer.
+        """
+        with Image.open(path) as image:
+            return ImageOps.exif_transpose(image).convert("RGB")
+
+    return open_rgb
 
 
 # ------------------------------------------------------------------------ service models

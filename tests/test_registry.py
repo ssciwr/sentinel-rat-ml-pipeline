@@ -1,7 +1,13 @@
-"""Tests of the model registry (`ml_pipeline.registry`) and of the config validation its types
-share, run with the tiny types of the test-only backend (`tests.support.tiny_models`).
+"""Tests of the model registry (`ml_pipeline.registry`), of what its backends import and of the
+config validation they share.
+
+Which libraries get imported is checked in a fresh interpreter, where nothing else has imported
+them: the SDKs are heavy, so a deployment must load only the libraries of the backends it runs.
 """
 
+import subprocess
+import sys
+from pathlib import Path
 from typing import get_args
 
 import pytest
@@ -12,18 +18,16 @@ from ml_pipeline.core.config import ClassifierConfig, DetectorConfig
 from ml_pipeline.core.detector import Detector
 from ml_pipeline.registry import ModelRegistry
 
+BACKEND_LIBRARIES = ("speciesnet",)
 INFO = {"name": "tiny-model"}
 DESCRIBED = {"info": INFO, "conf_limit": 0.25}
 
 # type name, role, and the other keys of a minimal valid config
 MODEL_TYPES = [
-    ("TinyDetector", Detector, DESCRIBED | {"rows": []}),
-    ("TinyClassifier", Classifier, DESCRIBED | {"classes": [{"genus": "Rattus"}]}),
+    ("SpeciesnetDetector", Detector, DESCRIBED),
+    ("SpeciesnetClassifier", Classifier, DESCRIBED),
 ]
 TYPE_NAMES = [name for name, _, _ in MODEL_TYPES]
-
-# every test sees the tiny types in the registry
-pytestmark = pytest.mark.usefixtures("tiny_registry")
 
 
 def _minimal_config(model_type: str) -> dict:
@@ -53,7 +57,7 @@ def test_every_type_looks_up_its_role_and_class(name, role, values):
         {},
         {"type": None},
         {"type": "ResNet"},
-        {"type": "tinyclassifier"},
+        {"type": "speciesnetclassifier"},
         {"type": "ModelBase"},
         {"type": 3},
     ],
@@ -68,19 +72,51 @@ def test_missing_or_unknown_type_raises_listing_the_known_types(config):
     assert repr(config.get("type")) in message
 
 
-@pytest.mark.parametrize("config", [["type", "TinyClassifier"], "TinyClassifier", None])
+@pytest.mark.parametrize(
+    "config", [["type", "SpeciesnetClassifier"], "SpeciesnetClassifier", None]
+)
 def test_looking_up_a_non_mapping_raises(config):
     """A config must be a mapping."""
     with pytest.raises(TypeError):
         ModelRegistry.lookup(config)
 
 
-def test_looking_up_in_an_empty_registry_says_that_no_type_is_registered(monkeypatch):
-    """Without any model type the error says so instead of listing nothing."""
-    monkeypatch.setattr(ModelRegistry, "TYPES", {})
-    with pytest.raises(ValueError, match=r"registered: none\)") as raised:
-        ModelRegistry.lookup({"type": "TinyDetector"})
-    assert repr("TinyDetector") in str(raised.value)
+def _assert_runs_without_importing(
+    script: str, libraries: tuple[str, ...], cwd: Path, *args: object
+) -> None:
+    """Run a script in a fresh interpreter and require it to succeed without having imported
+    any of the libraries.
+
+    Args:
+        script: Python source; `sys` is already imported.
+        libraries: Top-level module names that must not be imported.
+        cwd: Working directory of the interpreter.
+        *args: Command line arguments of the script.
+    """
+    source = (
+        "import sys\n"
+        f"{script}"
+        f"loaded = sorted(set({list(libraries)!r}) & set(sys.modules))\n"
+        "assert not loaded, f'imported {loaded}'\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", source, *map(str, args)],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_looking_up_types_imports_no_backend_library(tmp_path):
+    """Looking a type up does not load its backend."""
+    script = (
+        "from ml_pipeline.registry import ModelRegistry\n"
+        f"for name in {TYPE_NAMES!r}:\n"
+        '    ModelRegistry.lookup({"type": name})\n'
+    )
+    _assert_runs_without_importing(script, BACKEND_LIBRARIES, tmp_path)
 
 
 # ---------------------------------------------------- config validation (all backends)
@@ -89,8 +125,8 @@ def test_looking_up_in_an_empty_registry_says_that_no_type_is_registered(monkeyp
 @pytest.mark.parametrize(
     ("model_type", "base"),
     [
-        ("TinyDetector", DetectorConfig),
-        ("TinyClassifier", ClassifierConfig),
+        ("SpeciesnetDetector", DetectorConfig),
+        ("SpeciesnetClassifier", ClassifierConfig),
     ],
 )
 def test_config_validation_returns_a_config_of_the_models_role(
@@ -106,10 +142,10 @@ def test_config_validation_returns_a_config_of_the_models_role(
 @pytest.mark.parametrize(
     ("model_type", "key"),
     [
-        ("TinyDetector", "info"),
-        ("TinyDetector", "conf_limit"),
-        ("TinyClassifier", "info"),
-        ("TinyClassifier", "conf_limit"),
+        ("SpeciesnetDetector", "info"),
+        ("SpeciesnetDetector", "conf_limit"),
+        ("SpeciesnetClassifier", "info"),
+        ("SpeciesnetClassifier", "conf_limit"),
     ],
 )
 def test_config_validation_missing_required_key_raises(
@@ -126,8 +162,8 @@ def test_config_validation_missing_required_key_raises(
 @pytest.mark.parametrize(
     ("model_type", "key"),
     [
-        ("TinyDetector", "classes"),
-        ("TinyClassifier", "label_map"),
+        ("SpeciesnetDetector", "classes"),
+        ("SpeciesnetClassifier", "label_map"),
     ],
 )
 def test_config_validation_unknown_key_raises(model_type, key, model_kit, error_fields):
@@ -141,7 +177,7 @@ def test_config_validation_unknown_key_raises(model_type, key, model_kit, error_
 @pytest.mark.parametrize(
     "extra", [{}, {"label_map": None}], ids=["missing", "bare_yaml_key"]
 )
-@pytest.mark.parametrize("model_type", ["TinyDetector"])
+@pytest.mark.parametrize("model_type", ["SpeciesnetDetector"])
 def test_config_validation_detector_without_label_map_renames_nothing(
     model_type, extra, model_kit
 ):
