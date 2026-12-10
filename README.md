@@ -8,7 +8,7 @@
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
 [![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 
-Sentinel Rat ML Pipeline is a CPU-only FastAPI service for camera-trap images. It detects objects, crops animal detections, and classifies each crop by species. A deployment can pair detectors and classifiers from SpeciesNet, Ultralytics YOLO, and ONNX.
+Sentinel Rat ML Pipeline is a CPU-only FastAPI service for analyzing camera-trap images. It detects objects, crops animal detections, and classifies each crop by species. A deployment can pair detectors and classifiers from SpeciesNet, Ultralytics YOLO, and custom ONNX modules.
 
 ## Documentation
 
