@@ -48,6 +48,12 @@ def yolo_configs() -> dict[str, dict]:
     }
 
 
+def _hub_config(role: str) -> dict:
+    """Deployment config of the test model on Hugging Face for a role, from `configs/`."""
+    path = Path(__file__).parent / "configs" / f"onnx_{role}.yaml"
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
 def _analyze(service: ServiceContainer, *image_paths: str) -> list[dict]:
     """The results of analysing images of the watch folder."""
     body = service.request_json(
@@ -67,6 +73,12 @@ def _assert_relative_box(box: dict) -> None:
     """A box lies inside the image and its corners are ordered."""
     assert 0 <= box["x_min"] <= box["x_max"] <= 1
     assert 0 <= box["y_min"] <= box["y_max"] <= 1
+
+
+def _assert_hub_weights(card: dict, deployment: dict) -> None:
+    """The weights of a model card come from the repo and commit of its deployment."""
+    assert card["weights"].startswith(f"hf:{deployment['hf_repo']}/")
+    assert card["weights"].endswith(f"@{deployment['hf_revision']}")
 
 
 def test_health_answers_before_any_model_is_loaded(
@@ -106,7 +118,9 @@ def test_baseline_analysis_finds_and_classifies_an_animal(
         _assert_relative_box(detection["bbox"])
 
 
-def test_missing_image_is_left_out_of_the_results(service: ServiceContainer) -> None:
+def test_missing_image_is_left_out_of_the_results(
+    service: ServiceContainer,
+) -> None:
     service.request_json("POST", "/api/v1/session")
 
     results = _analyze(service, "rodent.jpg", "missing.jpg", "rodent.jpg")
@@ -195,16 +209,30 @@ def test_copied_onnx_bundles_return_their_boxes_and_classes(
         {
             "detected_class": "animal",
             "confidence": 0.875,
-            "bbox": {"x_min": 0.125, "y_min": 0.25, "x_max": 0.5, "y_max": 0.75},
+            "bbox": {
+                "x_min": 0.125,
+                "y_min": 0.25,
+                "x_max": 0.5,
+                "y_max": 0.75,
+            },
             "classifications": [
                 unknown_ranks
-                | {"genus": "Genusgreen", "species": "green", "confidence": 0.75}
+                | {
+                    "genus": "Genusgreen",
+                    "species": "green",
+                    "confidence": 0.75,
+                }
             ],
         },
         {
             "detected_class": "human",
             "confidence": 0.75,
-            "bbox": {"x_min": 0.5, "y_min": 0.125, "x_max": 0.875, "y_max": 0.5},
+            "bbox": {
+                "x_min": 0.5,
+                "y_min": 0.125,
+                "x_max": 0.875,
+                "y_max": 0.5,
+            },
             "classifications": [],
         },
     ]
@@ -242,8 +270,7 @@ def test_copied_bundles_build_a_session_again_after_a_restart(
 def test_hub_classifier_recognises_the_rodent_behind_a_full_frame_detector(
     service: ServiceContainer, onnx_bundles: OnnxBundles, tmp_path: Path
 ) -> None:
-    repo = "MaHaWo/rodent_classifier_test"
-    revision = "731406b01ed7ce9258ab8ef4ddbc4d81da436c71"
+    hub_classifier = _hub_config("classifier")
     # one `animal` box covering the whole image, so the classifier sees the image itself
     detector = onnx_bundles.write_constant_bundle(
         tmp_path / "detector",
@@ -256,20 +283,14 @@ def test_hub_classifier_recognises_the_rodent_behind_a_full_frame_detector(
     service.replace_folder(detector, target)
     body = {
         "detector": onnx_bundles.deployment(Path(target), "detector"),
-        "classifier": {
-            "type": "OnnxClassifier",
-            "hf_repo": repo,
-            "hf_revision": revision,
-            "conf_limit": 0.05,
-        },
+        "classifier": hub_classifier,
     }
 
     _, classifier = _cards(service.request_json("POST", "/api/v1/session", json=body))
 
     assert classifier["type"] == "OnnxClassifier"
     assert classifier["num_classes"] == 20
-    assert classifier["weights"].startswith(f"hf:{repo}/")
-    assert classifier["weights"].endswith(f"@{revision}")
+    _assert_hub_weights(classifier, hub_classifier)
 
     (result,) = _analyze(service, "rodent.jpg")
 
@@ -279,3 +300,35 @@ def test_hub_classifier_recognises_the_rodent_behind_a_full_frame_detector(
     top = max(detection["classifications"], key=lambda c: c["confidence"])
     assert (top["genus"], top["species"]) == ("Mus", "musculus")
     assert top["confidence"] == pytest.approx(0.7755, abs=0.01)
+
+
+def test_hub_detector_label_map_adherence(
+    service: ServiceContainer,
+) -> None:
+    body = {role: _hub_config(role) for role in ("detector", "classifier")}
+
+    detector, _ = _cards(service.request_json("POST", "/api/v1/session", json=body))
+
+    assert detector["type"] == "OnnxDetector"
+    assert sorted(detector["labels"]) == ["animal", "monster"]
+    _assert_hub_weights(detector, body["detector"])
+
+    # owl.jpg is a CC0 photo of Ketupa zeylonensis, a `monster` in the label map:
+    # https://www.inaturalist.org/observations/399059512
+    rodent, owl = _analyze(service, "rodent.jpg", "owl.jpg")
+
+    assert any(d["detected_class"] == "animal" for d in rodent["detections"])
+    assert any(d["detected_class"] == "monster" for d in owl["detections"])
+    for detection in rodent["detections"] + owl["detections"]:
+        box = detection["bbox"]
+        _assert_relative_box(box)
+        # boxes left in input pixels and only clamped to 0-1 would collapse to zero area
+        assert box["x_min"] < box["x_max"]
+        assert box["y_min"] < box["y_max"]
+        # only `animal` detections are passed on to the classifier
+        if detection["detected_class"] == "animal":
+            assert detection["classifications"]
+        elif detection["detected_class"] == "monster":
+            assert detection["classifications"] == []
+        else:
+            pytest.fail(f"label outside the label map: {detection['detected_class']}")

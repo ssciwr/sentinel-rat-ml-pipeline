@@ -1,0 +1,33 @@
+# Deployment config of the test detector on Hugging Face, pinned to one commit
+type: OnnxDetector
+hf_repo: MaHaWo/rodent_detector_test
+hf_revision: a963a56ab88f8c1473fa38cc796c7a89b0822136
+conf_limit: 0.25
+# the 26 species of the model: `animal` detections are classified, `monster` detections are not
+label_map:
+  Accipiter virgatus: animal
+  Bandicota bengalensis: animal
+  Bandicota indica: animal
+  Canis familiaris: animal
+  Falco tinnunculus: animal
+  Felis catus: animal
+  Glaucidium castanotum: animal
+  Glaucidium radiatum: animal
+  Ketupa nipalensis: monster
+  Ketupa zeylonensis: monster
+  Milvus migrans: animal
+  Mus booduga: animal
+  Mus musculus: animal
+  Naja naja: monster
+  Ninox scutulata: monster
+  Otus thilohoffmanni: monster
+  Pavo cristatus: monster
+  Ptyas mucosa: animal
+  Python molurus: animal
+  Rattus norvegicus: animal
+  Rattus rattus: animal
+  Suncus murinus: animal
+  Tatera indica: animal
+  Tyto javanica: animal
+  Urva edwardsii: animal
+  Vandeleuria oleraceus: animal
