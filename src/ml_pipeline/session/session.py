@@ -111,7 +111,7 @@ class Session:
             ValueError, TypeError, OSError, ImportError, RuntimeError: A backend cannot be
                 imported or the weights of a model cannot be loaded (see the model class'
                 `from_config`).
-            WeightsDownloadError: Weights could not be downloaded from the Hugging Face Hub.
+            WeightsDownloadError: Weights could not be downloaded.
         """
         detector_type = lookup(detector_config.values)
         classifier_type = lookup(classifier_config.values)
@@ -200,14 +200,14 @@ def build_session(
     Raises:
         SessionConfigError: A config is invalid, its local weights cannot be loaded, or the
             detector cannot output `animal`; the message names the error.
-        WeightsDownloadError: Weights could not be downloaded from the Hugging Face Hub.
+        WeightsDownloadError: Weights could not be downloaded.
     """
     try:
         return Session.build(detector, classifier, lookup)
     except (OSError, ValueError, TypeError, ImportError, RuntimeError) as error:
         # anticipated: every way a config can be invalid (ValueError, including pydantic's
-        # ValidationError, or TypeError) or point at unusable weights, including download
-        # failures inside the SpeciesNet SDK (OSErrors), bad transform arguments (TypeError)
-        # and missing or failing backend libraries (ImportError, RuntimeError).
+        # ValidationError, or TypeError) or point at unusable weights (OSErrors, such as a
+        # missing file), bad transform arguments (TypeError) and missing or failing backend
+        # libraries (ImportError, RuntimeError).
         # WeightsDownloadError is none of these and passes through for its own handling.
         raise SessionConfigError(f"{type(error).__name__}: {error}") from error

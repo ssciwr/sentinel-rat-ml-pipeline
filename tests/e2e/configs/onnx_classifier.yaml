@@ -1,0 +1,6 @@
+# Deployment config of the test classifier on Hugging Face, pinned to one commit
+type: OnnxClassifier
+hf_repo: MaHaWo/rodent_classifier_test
+hf_revision: 731406b01ed7ce9258ab8ef4ddbc4d81da436c71
+# the model has 20 classes, so at least the most likely one always reaches 1/20
+conf_limit: 0.05

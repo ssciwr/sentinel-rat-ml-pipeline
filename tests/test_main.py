@@ -5,6 +5,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+import requests
 import yaml
 from fastapi.testclient import TestClient
 from huggingface_hub import constants as hub_constants
@@ -531,6 +532,34 @@ def test_post_session_with_failing_hub_download_is_rejected(
     detail = response.json()["detail"]
     assert uploaded["hf_repo"] in detail
     assert uploaded["hf_revision"] in detail
+    assert client.get("/api/v1/session").json() == old
+
+
+def test_post_session_with_failing_speciesnet_download_is_rejected(
+    client, monkeypatch
+) -> None:
+    """A download failing inside the SpeciesNet SDK gives 502; the running session stays."""
+    old = client.get("/api/v1/session").json()
+
+    def failing_sdk(model_name, **kwargs):
+        raise requests.ConnectionError("network unreachable")
+
+    monkeypatch.setattr(
+        "ml_pipeline.backends.speciesnet.SpeciesNetDetector", failing_sdk
+    )
+    model_path = "kaggle:google/speciesnet/pyTorch/v4.0.3b/1"
+    uploaded = {
+        "type": "SpeciesnetDetector",
+        "info": TinyService.DETECTOR_INFO,
+        "preprocessing": {},
+        "conf_limit": 0.1,
+        "model_path": model_path,
+    }
+
+    response = client.post("/api/v1/session", json={"detector": uploaded})
+
+    assert response.status_code == 502
+    assert model_path in response.json()["detail"]
     assert client.get("/api/v1/session").json() == old
 
 

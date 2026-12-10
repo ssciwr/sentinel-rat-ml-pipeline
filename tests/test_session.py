@@ -269,7 +269,7 @@ def _failing_lookup(error: Exception):
 
 @pytest.mark.parametrize("error_type", [OSError, ImportError, RuntimeError])
 def test_model_that_fails_to_build_is_a_session_config_error(error_type):
-    """A valid config whose model cannot be built (weights not loadable or downloadable,
+    """A valid config whose model cannot be built (weights not loadable,
     backend library missing or failing) is a SessionConfigError naming the error type."""
     with pytest.raises(SessionConfigError, match=f"{error_type.__name__}: no weights"):
         build_session(
