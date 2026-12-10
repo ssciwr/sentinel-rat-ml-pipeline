@@ -12,7 +12,7 @@ import numpy as np
 import onnx
 import pytest
 from huggingface_hub import constants as hub_constants
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 from onnx import TensorProto, helper, numpy_helper
 from PIL import Image
@@ -403,6 +403,179 @@ def test_onnx_detector_contract_violations_raise(
         model_kit.build(onnx_config(bundle, "detector", conf_limit=0.25)).predict(
             colour_images[0]
         )
+
+
+# ------------------------------------------------------------- boxes in input pixels
+
+
+def _write_pixel_detector(
+    directory: Path,
+    onnx_bundles,
+    info: dict[str, str],
+    rows: list[list[float]],
+    input_size: tuple[int, int] | None,
+) -> Path:
+    """A detector whose graph returns `rows` with corners in pixels of its input tensor.
+
+    `input_size` is the fixed (height, width) of the input, to which images are resized. With
+    None both are dynamic, and images are resized to a shorter edge of 8, keeping the aspect
+    ratio, so the tensor differs in size from image to image and from the image itself.
+    """
+    if input_size is None:
+        input_shape = [1, 3, None, None]
+        resize = [8]
+    else:
+        input_shape = [1, 3, *input_size]
+        resize = [list(input_size)]
+    return onnx_bundles.write_constant_bundle(
+        directory,
+        role="detector",
+        info=info,
+        classes=DETECTOR_LABELS,
+        output=[rows],
+        input_shape=input_shape,
+        box_coordinates="input_pixels",
+        preprocessing=[
+            {"name": "PILToTensor"},
+            {"name": "ToDtype", "args": ["float32"], "kwargs": {"scale": True}},
+            {"name": "Resize", "args": resize},
+        ],
+    )
+
+
+@st.composite
+def pixel_boxes(draw, margin: float = 0.0) -> tuple[tuple[int, int], list[float]]:
+    """A non-square input (height, width) and ordered xyxy corners in its pixels, reaching up
+    to `margin` times the side length beyond each edge."""
+    sides = st.integers(min_value=2, max_value=64)
+    height, width = draw(
+        st.tuples(sides, sides).filter(lambda size: size[0] != size[1])
+    )
+
+    def ordered_pair(side: int) -> list[float]:
+        corners = st.floats(
+            min_value=-margin * side, max_value=(1 + margin) * side, width=32
+        )
+        return sorted(draw(st.tuples(corners, corners)))
+
+    (x_min, x_max), (y_min, y_max) = ordered_pair(width), ordered_pair(height)
+    return (height, width), [x_min, y_min, x_max, y_max]
+
+
+def _predict_pixel_box(
+    tmp_path_factory,
+    case: tuple[tuple[int, int], list[float]],
+    image: Image.Image,
+    model_kit,
+    onnx_bundles,
+    onnx_config,
+) -> list[Detection]:
+    """Detections of a pixel detector returning the one box of a `pixel_boxes` case."""
+    input_size, corners = case
+    bundle = _write_pixel_detector(
+        tmp_path_factory.mktemp("pixels") / "detector",
+        onnx_bundles,
+        model_kit.INFO,
+        [[*corners, 0.9, 0.0]],
+        input_size,
+    )
+    return model_kit.build(onnx_config(bundle, "detector")).predict(image)
+
+
+@PROPERTY_SETTINGS
+@given(case=pixel_boxes())
+def test_onnx_detector_divides_pixel_boxes_by_the_input_size(
+    tmp_path_factory, case, colour_images, model_kit, onnx_bundles, onnx_config
+):
+    """x is relative to the width and y to the height of the input tensor, not of the image."""
+    (height, width), (x_min, y_min, x_max, y_max) = case
+
+    (detection,) = _predict_pixel_box(
+        tmp_path_factory, case, colour_images[0], model_kit, onnx_bundles, onnx_config
+    )
+
+    assert _box_coords([detection]) == pytest.approx(
+        [x_min / width, y_min / height, x_max / width, y_max / height], abs=1e-6
+    )
+
+
+@PROPERTY_SETTINGS
+@given(case=pixel_boxes(margin=2.0))
+# infinite corners are beyond the edges, too: this box is clipped to the whole input
+@example(case=((4, 8), [float("-inf"), 0.0, float("inf"), 4.0]))
+def test_onnx_detector_clips_pixel_boxes_to_the_input(
+    tmp_path_factory, case, colour_images, model_kit, onnx_bundles, onnx_config
+):
+    """Corners beyond an edge of the input are moved onto it."""
+    (height, width), (x_min, y_min, x_max, y_max) = case
+
+    (detection,) = _predict_pixel_box(
+        tmp_path_factory, case, colour_images[0], model_kit, onnx_bundles, onnx_config
+    )
+
+    relative = [x_min / width, y_min / height, x_max / width, y_max / height]
+    assert _box_coords([detection]) == pytest.approx(
+        np.clip(relative, 0.0, 1.0).tolist(), abs=1e-6
+    )
+    assert all(0.0 <= corner <= 1.0 for corner in _box_coords([detection]))
+
+
+def test_onnx_detector_scales_pixel_boxes_by_each_input_tensor(
+    tmp_path, model_kit, onnx_bundles, onnx_config
+):
+    """With a dynamic input size every image is scaled by the size of its own tensor."""
+    bundle = _write_pixel_detector(
+        tmp_path / "detector",
+        onnx_bundles,
+        model_kit.INFO,
+        [[2.0, 2.0, 6.0, 4.0, 0.9, 0.0]],
+        input_size=None,
+    )
+    model = model_kit.build(onnx_config(bundle, "detector"))
+
+    # the tensors are 8 high and 16 wide, and 24 high and 8 wide
+    wide = model.predict(Image.new("RGB", (40, 20)))
+    tall = model.predict(Image.new("RGB", (10, 30)))
+
+    assert _box_coords(wide) == pytest.approx([2 / 16, 2 / 8, 6 / 16, 4 / 8])
+    assert _box_coords(tall) == pytest.approx([2 / 8, 2 / 24, 6 / 8, 4 / 24])
+
+
+@pytest.mark.parametrize(
+    "corners",
+    [
+        [float("nan"), 1.0, 4.0, 3.0],
+        [1.0, 1.0, 4.0, float("nan")],
+        [6.0, 1.0, 2.0, 3.0],
+        [1.0, 3.0, 4.0, 1.0],
+        # clipping would hide the wrong order of these
+        [30.0, 1.0, 20.0, 3.0],
+        [1.0, -1.0, 4.0, -2.0],
+    ],
+    ids=[
+        "nan_x",
+        "nan_y",
+        "inverted_x",
+        "inverted_y",
+        "inverted_x_outside",
+        "inverted_y_outside",
+    ],
+)
+def test_onnx_detector_rejects_invalid_pixel_boxes(
+    tmp_path, colour_images, corners, model_kit, onnx_bundles, onnx_config
+):
+    """Clipping does not excuse NaN or reversed corners of a kept row."""
+    bundle = _write_pixel_detector(
+        tmp_path / "detector",
+        onnx_bundles,
+        model_kit.INFO,
+        [[*corners, 0.9, 0.0]],
+        input_size=(4, 8),
+    )
+    model = model_kit.build(onnx_config(bundle, "detector"))
+
+    with pytest.raises(ValueError, match="(?i)box"):
+        model.predict(colour_images[0])
 
 
 # ------------------------------------------------------------ configuration validation

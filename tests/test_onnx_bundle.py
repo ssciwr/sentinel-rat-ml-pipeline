@@ -238,6 +238,34 @@ def test_manifest_rejects_unsupported_tensor_specs(
         Manifest.model_validate(manifest)
 
 
+def test_detector_manifest_requires_box_coordinates(detector_manifest: dict):
+    """A detector must say in which units its box corners are; there is no default."""
+    spec = dict(detector_manifest["output"])
+    del spec["box_coordinates"]
+    with pytest.raises(ValidationError, match="box_coordinates"):
+        Manifest.model_validate(detector_manifest | {"output": spec})
+
+
+@pytest.mark.parametrize("value", ["pixels", "absolute", "Relative", "", None, 1])
+def test_detector_manifest_rejects_unknown_box_coordinates(
+    detector_manifest: dict, value
+):
+    """Only the known units are accepted."""
+    # the unchanged manifest is valid, so the rejection below is due to the value alone
+    assert Manifest.model_validate(detector_manifest)
+    spec = detector_manifest["output"] | {"box_coordinates": value}
+    with pytest.raises(ValidationError, match="box_coordinates"):
+        Manifest.model_validate(detector_manifest | {"output": spec})
+
+
+@pytest.mark.parametrize("value", ["relative", "input_pixels"])
+def test_classifier_manifest_rejects_box_coordinates(classifier_manifest: dict, value):
+    """A classifier has no boxes, so it cannot declare their units."""
+    spec = classifier_manifest["output"] | {"box_coordinates": value}
+    with pytest.raises(ValidationError, match="box_coordinates"):
+        Manifest.model_validate(classifier_manifest | {"output": spec})
+
+
 @pytest.mark.parametrize("shape", [[1, 3, 2, 2], [None, 3, None, None]])
 def test_manifest_accepts_fixed_and_dynamic_image_shapes(
     classifier_manifest: dict, shape
