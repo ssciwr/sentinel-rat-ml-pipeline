@@ -532,7 +532,7 @@ The weights must match the role: detector weights for `YoloDetector`, classifier
 
 ### Image
 
-The [Dockerfile](Dockerfile) builds on `python:3.13-slim`. It copies `pyproject.toml`, `src/` and `configs/` into `/app` and installs the project with `pip install .`. Dependency versions are resolved when the image is built, not pinned. `torch` and `torchvision` come from the CPU-only PyTorch index, and the image adds the system libraries that the OpenCV build required by ultralytics and by SpeciesNet's dependencies (yolov5 and sahi) needs. The image contains no model weights and no images: models are downloaded on first use or mounted. It exposes port 8000 and starts `python -m ml_pipeline.main`.
+The [Dockerfile](Dockerfile) builds on `python:3.13-slim`. It copies `pyproject.toml`, `src/` and `configs/` into `/app` and installs the project with `pip install .`. Dependency versions are resolved when the image is built, not pinned. `torch` and `torchvision` come from the CPU-only PyTorch index, and the image adds the system libraries that the OpenCV build required by ultralytics and by SpeciesNet's dependencies (yolov5 and sahi) needs. The image contains no model weights and no images: models are downloaded on first use or mounted. It sets `YOLO_AUTOINSTALL=false`, so ultralytics does not install missing packages at runtime; local runs keep ultralytics' default (auto-install on) unless you set that variable. It exposes port 8000 and starts `python -m ml_pipeline.main`.
 
 ```bash
 docker build -t sentinel-rat-ml-pipeline .

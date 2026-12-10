@@ -1,12 +1,16 @@
 """Tests for image loading and cropping (`ml_pipeline.analysis.images`)."""
 
+import importlib
 import math
+import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from PIL import Image, ImageFile
+from PIL import Image, ImageFile, UnidentifiedImageError
 
 from ml_pipeline.analysis.images import crop, load_image
 from ml_pipeline.core.types import BoundingBox
@@ -106,6 +110,91 @@ def test_load_image_accepts_truncated_jpeg(watch_folder, monkeypatch, image_file
     image = load_image(watch_folder, "truncated.jpg")
     assert image.size == (64, 48)
     assert image.mode == "RGB"
+
+
+# ------------------------------------------------- load_image with the YOLO backend
+
+# Importing the YOLO backend imports ultralytics, which replaces `PIL.Image.open` so that a
+# file Pillow cannot identify is retried with a HEIF plugin. These tests never let ultralytics
+# install that plugin: they must find it among the dependencies.
+
+# builds a session from the two config files and analyses images of the watch folder
+ANALYZE_WITH_YOLO_SCRIPT = """\
+import sys
+from pathlib import Path
+
+import ml_pipeline.backends.yolo
+from ml_pipeline.analysis.pipeline import analyze_images
+from ml_pipeline.registry import ModelRegistry
+from ml_pipeline.session.session import ConfigSource, Session
+
+session = Session.build(
+    ConfigSource.from_file(sys.argv[1]),
+    ConfigSource.from_file(sys.argv[2]),
+    ModelRegistry.lookup,
+)
+watch_folder = Path(sys.argv[3])
+response = analyze_images(
+    ["notes.jpg", "image.png"], session.detector, session.classifier, watch_folder
+)
+read = [result.image_path for result in response.results]
+assert read == ["image.png"], read
+"""
+
+
+def test_unidentifiable_file_is_skipped_with_the_yolo_backend_imported(
+    onnx_env_configs, watch_folder, image_files, tmp_path
+):
+    """A file that is no image stays an OSError, so only it is left out of the analysis."""
+    image_files.write_non_image(watch_folder / "notes.jpg")
+    image_files.write_two_colour_image(watch_folder / "image.png")
+
+    # a fresh interpreter, as ultralytics reads these settings when it is first imported
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            ANALYZE_WITH_YOLO_SCRIPT,
+            *map(str, [*onnx_env_configs, watch_folder]),
+        ],
+        cwd=tmp_path,
+        env=os.environ | {"YOLO_AUTOINSTALL": "false", "YOLO_OFFLINE": "true"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.fixture(scope="module")
+def yolo_backend_without_auto_install():
+    """Import the YOLO backend into this process, with ultralytics not installing packages and,
+    on its first import, not looking for the network."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("YOLO_AUTOINSTALL", "false")
+        patch.setenv("YOLO_OFFLINE", "true")
+        importlib.import_module("ml_pipeline.backends.yolo")
+        # another test module may have imported ultralytics before the variable was set
+        checks = importlib.import_module("ultralytics.utils.checks")
+        patch.setattr(checks, "AUTOINSTALL", False)
+        yield
+
+
+@settings(
+    deadline=None,
+    max_examples=100,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+# the leading text matches no image format, whatever follows
+@given(content=st.just(b"") | st.binary().map(lambda tail: b"not an image " + tail))
+def test_load_image_non_image_bytes_are_unidentified_with_the_yolo_backend_imported(
+    yolo_backend_without_auto_install, watch_folder, content
+):
+    """Bytes that are no image raise Pillow's error, never an error about a missing plugin."""
+    (watch_folder / "upload.jpg").write_bytes(content)
+    with pytest.raises(UnidentifiedImageError):
+        load_image(watch_folder, "upload.jpg")
 
 
 # ------------------------------------------------------------------------------- crop

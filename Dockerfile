@@ -3,6 +3,8 @@ FROM python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
+# ultralytics must not install packages into the running container
+ENV YOLO_AUTOINSTALL=false
 
 # ultralytics and yolov5 pull in the GUI build of OpenCV, which needs these libraries
 RUN apt-get update && apt-get install -y --no-install-recommends libxcb1 libgl1 libglib2.0-0 \
