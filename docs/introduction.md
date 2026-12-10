@@ -2,13 +2,13 @@
 
 Sentinel Rat ML Pipeline is a FastAPI service that detects animals in camera-trap images and classifies each detected animal by species. Clients send image paths relative to a watch folder. The service reads the images, runs the detector, then crops each detection labelled `animal` and runs the classifier on the crop. Inference runs on CPU, one image or crop at a time.
 
-The [overview](overview/index.md) explains the HTTP API, operations and the three model tracks. The [developer documentation](developer/index.md) covers tests, architecture, extension points and the Python API.
+The [overview](overview/index.md) explains the HTTP API, operations and the three model classes currently available. The [developer documentation](developer/index.md) covers tests, architecture, extension points and the Python API.
 
 ## Get the repository
 
 Use Git to clone the repository.
 
-```bash
+``` bash
 git clone https://github.com/ssciwr/sentinel-rat-ml-pipeline.git
 cd sentinel-rat-ml-pipeline
 ```
@@ -23,7 +23,7 @@ cd sentinel-rat-ml-pipeline
 
 Install the runtime dependencies from the repository root. Start the server with the baseline detector and classifier. Replace `/path/to/camera-traps` with the directory containing your images.
 
-```bash
+``` bash
 uv sync
 WATCH_FOLDER_DOCKER=/path/to/camera-traps \
 DETECTOR_CONFIG=configs/speciesnet_detector.yaml \
@@ -31,14 +31,15 @@ CLASSIFIER_CONFIG=configs/speciesnet_classifier.yaml \
 uv run python -m ml_pipeline.main
 ```
 
-The server binds to `0.0.0.0` on port `8000` by default. Change the port with `ML_PIPELINE_PORT`. The service has no built-in authentication. Review the [session security guidance](overview/sessions.md#security) before making it reachable from other machines.
+The server binds to `0.0.0.0` on port `8000` by default. Change the port with `ML_PIPELINE_PORT`. The service has no built-in authentication.
 
 In another terminal, check liveness, load the models and analyze an image. Replace `a.jpg` with a path relative to the watch folder on the server. The first request to `/api/v1/session` downloads the [baseline models](overview/speciesnet.md#baseline-configs) if needed and may take a while.
 
-```bash
-curl http://127.0.0.1:8000/health
-curl http://127.0.0.1:8000/api/v1/session
+``` bash
+curl http://127.0.0.1:8000/health # check health
+curl http://127.0.0.1:8000/api/v1/session # check session status
 
+# analyse image
 curl -X POST http://127.0.0.1:8000/api/v1/analyze \
   -H 'Content-Type: application/json' \
   -d '{"image_paths": ["a.jpg"]}'
@@ -50,7 +51,7 @@ Open `http://127.0.0.1:8000/docs` to try the endpoints in FastAPI's interactive 
 
 Build the image from the repository root and start a container with the baseline configs. Replace `/path/to/camera-traps` with the host's image directory. The mount makes it available at `/data/images`, the default watch folder. The named `/models` volume keeps downloaded weights for subsequent runs.
 
-```bash
+``` bash
 docker build -t sentinel-rat-ml-pipeline .
 docker run -d --name sentinel-rat \
   -p 127.0.0.1:8000:8000 \
@@ -60,4 +61,4 @@ docker run -d --name sentinel-rat \
   sentinel-rat-ml-pipeline
 ```
 
-Use the quick-start requests above to verify the container. See [Docker deployment](overview/docker.md) for volume behavior, Compose and local model bundles, and [operating workflows](overview/workflows.md) for model changes, results and logs.
+Use the health-check requests above to verify the container. See [Docker deployment](overview/docker.md) for volume behavior, Compose and local model bundles, and [operating workflows](overview/workflows.md) for model changes, results and logs.
