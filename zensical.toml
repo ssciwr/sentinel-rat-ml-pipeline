@@ -1,0 +1,40 @@
+[project]
+site_name = "Sentinel Rat ML Pipeline"
+site_url = "https://ssciwr.github.io/sentinel-rat-ml-pipeline/"
+repo_url = "https://github.com/ssciwr/sentinel-rat-ml-pipeline"
+site_dir = "build/docs"
+nav = [
+    { Home = "index.md" },
+    { Introduction = "introduction.md" },
+    { Overview = [
+        "overview/index.md",
+        "overview/api.md",
+        "overview/sessions.md",
+        "overview/model-configs.md",
+        "overview/speciesnet.md",
+        "overview/yolo26.md",
+        "overview/onnx.md",
+        "overview/docker.md",
+        "overview/workflows.md",
+    ] },
+    { "Developer guide" = [
+        "developer/index.md",
+        "developer/setup.md",
+        "developer/architecture.md",
+        "developer/extending.md",
+        "developer/python-api.md",
+    ] },
+]
+
+# Zensical's default Markdown extensions include native Mermaid fences.
+[project.plugins.mkdocstrings.handlers.python]
+paths = ["src"]
+
+[project.plugins.mkdocstrings.handlers.python.options]
+docstring_style = "google"
+allow_inspection = false
+heading_level = 4
+show_root_heading = true
+show_root_full_path = false
+show_source = false
+members = false
