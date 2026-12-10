@@ -36,6 +36,7 @@
   - [Example: run the baseline models in Docker](#example-run-the-baseline-models-in-docker)
   - [Example: run a local ONNX bundle in Docker](#example-run-a-local-onnx-bundle-in-docker)
   - [Example: Docker Compose](#example-docker-compose)
+  - [Adding a model on the server](#adding-a-model-on-the-server)
 - [For developers](#for-developers)
   - [Setup and tests](#setup-and-tests)
   - [Modules](#modules)
@@ -257,7 +258,7 @@ curl -X POST http://127.0.0.1:8000/api/v1/session
 # switch the classifier
 curl -X POST http://127.0.0.1:8000/api/v1/session \
   -H "Content-Type: application/json" \
-  -d '{"classifier": {"type": "YoloClassifier", "info": {"name": "c", "version": "1"}, "model_path": "/etc/ml/cls.pt", "conf_limit": 0.25, "preprocessing": {}, "classes": [{"genus": "Rattus", "species": "norvegicus"}]}}'
+  -d '{"classifier": {"type": "YoloClassifier", "info": {"name": "c", "version": "1"}, "model_path": "/models/cls.pt", "conf_limit": 0.25, "preprocessing": {}, "classes": [{"genus": "Rattus", "species": "norvegicus"}]}}'
 ```
 
 ### GET /health
@@ -312,6 +313,8 @@ A session is immutable: it is replaced as a whole, never changed in place.
 
 Model configs choose the artifacts the server loads. Some backends deserialize pickled checkpoints, which can run code when loaded. Use trusted model sources and restrict the session endpoint to trusted clients. The service has no authentication of its own; run it on a trusted network or behind a reverse proxy that restricts `POST /api/v1/session`.
 
+In Docker, the container can modify everything in the writable `/models` mount (configs, bundles, weights, caches) and such changes persist; a malicious pickled checkpoint, for example, can rewrite them. Anyone with write access to `/models` controls what the server loads, so treat that access like access to the session endpoint. A Hub login inside the container would also store its token under `HF_HOME` in this volume.
+
 ## Model deployments
 
 A deployment config says which model class to run and where its weights come from. For each role (detector, classifier) one config file is named by `DETECTOR_CONFIG` or `CLASSIFIER_CONFIG`, or one JSON object is uploaded with `POST /api/v1/session`. The two formats have the same keys.
@@ -358,7 +361,7 @@ A local detector deployment file:
 
 ```yaml
 type: OnnxDetector
-bundle_path: /etc/ml/animal-detector
+bundle_path: /models/animal-detector
 conf_limit: 0.25
 label_map: {rodent: animal}
 ```
@@ -507,7 +510,7 @@ info:
   name: rodent-classifier
   version: "0.1"
   description: Rodent species classifier
-model_path: /etc/ml/rodent-cls.pt   # local weights; or hf_repo + hf_filename (+ hf_revision)
+model_path: /models/rodent-cls.pt   # local weights; or hf_repo + hf_filename (+ hf_revision)
 conf_limit: 0.25                    # [0, 1]
 preprocessing: {}                   # required; e.g. {resize: {size: [448, 448]}}
 classes:                            # classifiers: one taxonomy entry per model output, in order
@@ -532,7 +535,7 @@ The weights must match the role: detector weights for `YoloDetector`, classifier
 
 ### Image
 
-The [Dockerfile](Dockerfile) builds on `python:3.13-slim`. It copies `pyproject.toml`, `src/` and `configs/` into `/app` and installs the project with `pip install .`. Dependency versions are resolved when the image is built, not pinned. `torch` and `torchvision` come from the CPU-only PyTorch index, and the image adds the system libraries that the OpenCV build required by ultralytics and by SpeciesNet's dependencies (yolov5 and sahi) needs. The image contains no model weights and no images: models are downloaded on first use or mounted. It sets `YOLO_AUTOINSTALL=false`, so ultralytics does not install missing packages at runtime; local runs keep ultralytics' default (auto-install on) unless you set that variable. It exposes port 8000 and starts `python -m ml_pipeline.main`.
+The [Dockerfile](Dockerfile) builds on `python:3.13-slim`. It copies `pyproject.toml`, `src/` and `configs/` into `/app` and installs the project with `pip install .`. Dependency versions are resolved when the image is built, not pinned. `torch` and `torchvision` come from the CPU-only PyTorch index, and the image adds the system libraries that the OpenCV build required by ultralytics and by SpeciesNet's dependencies (yolov5 and sahi) needs. The image contains no model weights and no images: models are downloaded on first use or copied in. It declares one volume, `/models`, for uploaded bundles and weights and for the download caches. `HF_HOME=/models/cache/huggingface` and `KAGGLEHUB_CACHE=/models/cache/kagglehub` point the Hugging Face and Kaggle caches into it. It sets `YOLO_AUTOINSTALL=false`, so ultralytics does not install missing packages at runtime; local runs keep ultralytics' default (auto-install on) unless you set that variable. It exposes port 8000 and starts `python -m ml_pipeline.main`.
 
 ```bash
 docker build -t sentinel-rat-ml-pipeline .
@@ -548,10 +551,9 @@ The container is configured through environment variables and volumes.
 | `WATCH_FOLDER_DOCKER` | `-e` | Folder inside the container that request image paths are relative to (default `/data/images`). Mount the images there. |
 | `ML_PIPELINE_PORT` | `-e` | Port the server listens on (default `8000`). If you change it, map that port with `-p`. |
 | Images | `-v <host dir>:/data/images:ro` | Mount the image folder read-only at `WATCH_FOLDER_DOCKER`. Clients send paths relative to it. |
-| Model configs, weights and folders | `-v <host dir>:/etc/ml:ro` | For config files, ONNX bundles, YOLO weights files and local model folders. Use container paths in the config files. |
-| Download cache | `-v <volume>:/root/.cache` | SpeciesNet models and the MegaDetector weights (cached by `kagglehub`) and Hugging Face downloads are stored under `/root/.cache`. Without a volume they are downloaded again for every new container. |
+| Models | `-v <host dir or volume>:/models` | Writable (see [Security](#security)). Holds config files, ONNX bundles, YOLO weights files and local model folders, and the download caches (`cache/huggingface`, `cache/kagglehub`). Use container paths such as `/models/<name>` in the config files. Without a mount, Docker creates an anonymous volume here (see [Adding a model on the server](#adding-a-model-on-the-server)). |
 
-The service does not read `.env` files itself; `--env-file` passes the variables to the container. YOLO asset names such as `yolo26n.pt` are downloaded into the working directory `/app`, which is lost with the container, so mount a weights file for production use.
+The service does not read `.env` files itself; `--env-file` passes the variables to the container. YOLO asset names such as `yolo26n.pt` are downloaded into the working directory `/app`, which is lost with the container, so name a weights file under `/models` for production use.
 
 ### Example: run the baseline models in Docker
 
@@ -567,7 +569,7 @@ docker run -d --name sentinel-rat \
   -p 8000:8000 \
   --env-file .env \
   -v /data/camera-traps:/data/images:ro \
-  -v sentinel-rat-cache:/root/.cache \
+  -v sentinel-rat-models:/models \
   sentinel-rat-ml-pipeline
 
 # the server is up as soon as /health answers; the models are not loaded yet
@@ -593,20 +595,20 @@ Keep the deployment configs and bundles in one host folder, here `./models`:
 
 ```
 models/
-  detector.yaml            # type: OnnxDetector, bundle_path: /etc/ml/animal-detector, conf_limit: 0.25
-  classifier.yaml          # type: OnnxClassifier, bundle_path: /etc/ml/rodent-classifier, conf_limit: 0.25
+  detector.yaml            # type: OnnxDetector, bundle_path: /models/animal-detector, conf_limit: 0.25
+  classifier.yaml          # type: OnnxClassifier, bundle_path: /models/rodent-classifier, conf_limit: 0.25
   animal-detector/         # bundle: config.yaml, model.onnx, README.md
   rodent-classifier/       # bundle: config.yaml, model.onnx, README.md
 ```
 
-The paths in the YAML files are container paths. Mount the folder at `/etc/ml` and point the settings at the files:
+The paths in the YAML files are container paths. Mount the folder at `/models` (writable, the download caches go there too) and point the settings at the files:
 
 ```bash
 docker run -d --name sentinel-rat \
   -p 8000:8000 \
-  -e DETECTOR_CONFIG=/etc/ml/detector.yaml \
-  -e CLASSIFIER_CONFIG=/etc/ml/classifier.yaml \
-  -v "$PWD/models":/etc/ml:ro \
+  -e DETECTOR_CONFIG=/models/detector.yaml \
+  -e CLASSIFIER_CONFIG=/models/classifier.yaml \
+  -v "$PWD/models":/models \
   -v /data/camera-traps:/data/images:ro \
   sentinel-rat-ml-pipeline
 
@@ -627,8 +629,7 @@ services:
     env_file: .env
     volumes:
       - /data/camera-traps:/data/images:ro
-      - ./models:/etc/ml:ro
-      - sentinel-rat-cache:/root/.cache
+      - <host dir or named volume>:/models
     restart: unless-stopped
     healthcheck:
       # the slim image has no curl
@@ -636,12 +637,35 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-
-volumes:
-  sentinel-rat-cache:
 ```
 
+This is a guide for the upstream integration; the repository ships no compose file. Replace `<host dir or named volume>` with a host folder such as `./models`, or with a named volume (then also list it under a top-level `volumes:` key). Without the `/models` line, `/models` is an anonymous volume.
+
 Start it with `docker compose up -d`. The health check only shows that the server is up; it does not build the session. Because the service has no authentication, publish the port only to trusted networks, e.g. `"127.0.0.1:8000:8000"`.
+
+### Adding a model on the server
+
+- With a host folder mounted at `/models`, copy the bundle into that folder.
+- With a named or anonymous volume (also when nothing is mounted), copy it into the running container: `docker cp ./animal-detector sentinel-rat:/models/` for the `docker run` container above, or `docker compose cp ./animal-detector ml-pipeline:/models/` with Compose.
+
+Then replace the session with `POST /api/v1/session` and the body `{"detector": {"type": "OnnxDetector", "bundle_path": "/models/animal-detector", "conf_limit": 0.25}}`, or reference the bundle in a config file and reload.
+
+To use an uploaded model after a restart, name it in a config file under `/models` and point `DETECTOR_CONFIG` or `CLASSIFIER_CONFIG` at that file.
+
+What happens to the files in `/models`:
+
+| | Host folder or named volume | Anonymous volume |
+| --- | --- | --- |
+| `docker restart` | kept | kept |
+| Container recreated (`docker compose up` after a change) | kept | kept |
+| `docker compose down`, `docker rm` | kept | not reused by the next container; left orphaned on disk |
+| `docker rm -v` | kept | deleted |
+| `docker compose down -v` | host folder kept; named volume declared in the compose file deleted, unless `external` | deleted |
+
+Pitfalls:
+
+- Create a host folder before the first start. Otherwise Docker creates it as root.
+- Downloads into `/models/cache` are owned by root, because the container runs as root.
 
 ## For developers
 
@@ -703,6 +727,8 @@ The code lives in `src/ml_pipeline/`. Dependencies point downwards: the API call
 Outside the package, `configs/` holds the baseline model configs, `tests/` the unit, property-based and integration tests, and the [Dockerfile](Dockerfile) builds the container.
 
 #### Module dependencies
+
+An arrow points from a module to a module it imports. Each package (and each backend) has its own colour, and an arrow has the colour of the module it starts from.
 
 ```mermaid
 flowchart TD
@@ -813,6 +839,37 @@ flowchart TD
     onnx_runtime --> transforms
     onnx_manifest --> model_config
     onnx_manifest --> types
+
+    %% box colour = package; arrow colour = the importing module's package
+    classDef c_app fill:#efe0d3,stroke:#92400e,stroke-width:2px,color:#111827
+    class main,config c_app
+    classDef c_api fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#111827
+    class routes,api_schemas c_api
+    classDef c_analysis fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#111827
+    class pipeline,images,analysis_schemas c_analysis
+    classDef c_session fill:#f3e8ff,stroke:#9333ea,stroke-width:2px,color:#111827
+    class session,session_schemas c_session
+    classDef c_registry fill:#fce7f3,stroke:#ec4899,stroke-width:2px,color:#111827
+    class registry c_registry
+    classDef c_yolo fill:#ffedd5,stroke:#f97316,stroke-width:2px,color:#111827
+    class yolo c_yolo
+    classDef c_speciesnet fill:#fee2e2,stroke:#dc2626,stroke-width:2px,color:#111827
+    class speciesnet c_speciesnet
+    classDef c_onnx fill:#cffafe,stroke:#0891b2,stroke-width:2px,color:#111827
+    class onnx_models,onnx_bundle,onnx_manifest,onnx_runtime c_onnx
+    classDef c_core fill:#e5e7eb,stroke:#6b7280,stroke-width:2px,color:#111827
+    class types,model_config,detector,classifier,image_check,errors,hub,rollup,model_type,transforms,weights c_core
+
+    %% linkStyle counts the arrows above from 0: renumber when adding or removing one
+    linkStyle 0,1 stroke:#92400e,stroke-width:2px
+    linkStyle 2,3,4,5,6,7,14 stroke:#2563eb,stroke-width:2px
+    linkStyle 8,9,10,11,12,13,21 stroke:#16a34a,stroke-width:2px
+    linkStyle 15,16,17,18,19,20,22 stroke:#9333ea,stroke-width:2px
+    linkStyle 36,37,38,39,40,41 stroke:#ec4899,stroke-width:2px
+    linkStyle 42,43,44,45,46,47 stroke:#f97316,stroke-width:2px
+    linkStyle 48,49,50,51,52 stroke:#dc2626,stroke-width:2px
+    linkStyle 53,54,55,56,57,58,59,60,61,62,63,64 stroke:#0891b2,stroke-width:2px
+    linkStyle 23,24,25,26,27,28,29,30,31,32,33,34,35 stroke:#6b7280,stroke-width:2px
 ```
 
 ### Class diagrams
