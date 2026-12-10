@@ -669,7 +669,6 @@ Pitfalls:
 
 - Create a host folder before the first start. Otherwise Docker creates it as root.
 - Downloads into `/models/cache` are owned by root, because the container runs as root.
-- Models in an old `sentinel-rat-cache` volume (mounted at `/root/.cache`) are downloaded once more.
 
 ## For developers
 
